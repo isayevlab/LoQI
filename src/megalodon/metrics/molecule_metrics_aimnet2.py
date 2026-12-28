@@ -9,6 +9,7 @@ from rdkit import Chem
 from torch import Tensor
 from torch import nn
 
+from megalodon.inference.runtime import inference_lock
 from megalodon.metrics.aimnet2.check_topology import check_topology
 from megalodon.metrics.aimnet2.dsopt import group_opt
 from megalodon.metrics.aimnet2.pair_geometry import (
@@ -308,15 +309,16 @@ class MoleculeAIMNet2Metrics:
         Returns:
             dict: Computed metrics.
         """
-        prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
-        prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-        try:
-            return self._evaluate_impl(molecules, reference_molecules, return_molecules)
-        finally:
-            torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
-            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+        with inference_lock:
+            prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+            prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+            try:
+                return self._evaluate_impl(molecules, reference_molecules, return_molecules)
+            finally:
+                torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+                torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
 
     def _evaluate_impl(self, molecules, reference_molecules=None, return_molecules=False):
         valid = [is_valid(mol) for mol in molecules]

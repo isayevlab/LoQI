@@ -14,6 +14,7 @@ from tqdm import tqdm
 
 from loqi.api import iter_sampled_batches, load_model
 from loqi.featurize import build_sampling_loader, load_molecules, mols_to_data_list
+from loqi.postprocess import validate_relaxation_inputs
 from megalodon.data.statistics import Statistics
 from megalodon.metrics.conformer_evaluation_callback import (
     ConformerEvaluationCallback,
@@ -37,6 +38,7 @@ def optimize_with_aimnet(
     aimnet_path = cfg.evaluation.energy_metrics_args.model_path or str(BUNDLED_AIMNET2_MODEL)
     if not os.path.exists(str(aimnet_path)):
         return None, None, f"AIMNet2 model not found: {aimnet_path}"
+    validate_relaxation_inputs(molecules, bundled=str(aimnet_path) == str(BUNDLED_AIMNET2_MODEL))
     if opt_batch_size is None:
         opt_batch_size = int(getattr(cfg.evaluation.energy_metrics_args, "batchsize", 100))
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -228,17 +230,19 @@ def main():
     skip_eval = not args.eval
     references = [] if not skip_eval else None
     ids = []
+    source_indices = []
     timesteps = args.n_steps
 
     n_failed = 0
     for batch, coords_list in tqdm(iter_sampled_batches(loaded, loader, steps=timesteps), desc="Sampling"):
-        for mol, coords in zip(batch["mol"], coords_list, strict=True):
+        for mol, coords, source in zip(batch["mol"], coords_list, batch.mol_idx.tolist(), strict=True):
             if not np.isfinite(coords).all():
                 n_failed += 1
                 continue
             generated.append(write_coords_to_mol(mol, coords))
             if not skip_eval:
                 references.append(mol)
+            source_indices.append(source)
             ids.append(mol.GetProp("_Name") if mol.HasProp("_Name") else "NA")
     if n_failed:
         print(f"Skipped {n_failed} conformers with non-finite coordinates.")
@@ -259,6 +263,7 @@ def main():
             raise RuntimeError(opt_error)
         generated = optimized
         if len(optimized) != len(valid_mask):
+            source_indices = [idx for idx, ok in zip(source_indices, valid_mask, strict=True) if ok]
             ids = [item for item, ok in zip(ids, valid_mask, strict=True) if ok]
             if references is not None:
                 references = [item for item, ok in zip(references, valid_mask, strict=True) if ok]
@@ -270,10 +275,9 @@ def main():
 
     if args.postprocess == "optimization+irmsd":
         # Group conformers by molecule identity before iRMSD so multi-molecule inputs never collide.
-        groups_by_mol: dict[tuple[str, int], list[int]] = {}
-        for idx, mol in enumerate(generated):
-            key = (ids[idx], mol.GetNumAtoms())
-            groups_by_mol.setdefault(key, []).append(idx)
+        groups_by_mol: dict[int, list[int]] = {}
+        for idx, source in enumerate(source_indices):
+            groups_by_mol.setdefault(source, []).append(idx)
         selected_indices: list[int] = []
         for idxs in groups_by_mol.values():
             sub_mols = [generated[i] for i in idxs]

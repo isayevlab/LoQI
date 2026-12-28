@@ -5,7 +5,9 @@ from __future__ import annotations
 import inspect
 import random
 import warnings
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
@@ -27,10 +29,12 @@ from loqi.fast_inference import (
 )
 from loqi.registry import DEFAULT_MODEL, MODELS, checkpoint_path
 from megalodon.data.batch_preprocessor import BatchPreProcessor
+from megalodon.inference.runtime import inference_lock
 from megalodon.metrics.conformer_evaluation_callback import convert_coords_to_np
 from megalodon.models.module import Graph3DInterpolantModel
 
 TARGET_MOLECULE_SIZE = 50
+_MAX_SAMPLER_VARIANTS = 2
 
 __all__ = [
     "TARGET_MOLECULE_SIZE",
@@ -89,8 +93,8 @@ class LoadedModel:
     use_cuda_graphs: bool = False
     max_cuda_graphs: int = DEFAULT_MAX_CUDA_GRAPHS
     use_triton: bool = True
-    _fast_samplers: dict[tuple[str, bool, str, bool, bool, int, bool], FastDenseSampler] = field(
-        default_factory=dict, repr=False
+    _fast_samplers: OrderedDict[tuple[str, bool, str, bool, bool, int, bool], FastDenseSampler] = field(
+        default_factory=OrderedDict, repr=False
     )
 
     @property
@@ -114,8 +118,9 @@ class LoadedModel:
 
     def clear_cuda_graphs(self) -> None:
         """Release cached CUDA graphs on any attached fast samplers."""
-        for sampler in self._fast_samplers.values():
-            sampler.clear_cuda_graphs()
+        with inference_lock:
+            for sampler in self._fast_samplers.values():
+                sampler.clear_cuda_graphs()
 
     def get_fast_sampler(
         self,
@@ -138,9 +143,21 @@ class LoadedModel:
         graphs = self.use_cuda_graphs if use_cuda_graphs is None else bool(use_cuda_graphs)
         mgraphs = self.max_cuda_graphs if max_cuda_graphs is None else max(1, int(max_cuda_graphs))
         triton = self.use_triton if use_triton is None else bool(use_triton)
+        if self.device.type != "cuda":
+            comp = graphs = triton = False
+        if not comp:
+            cmode, cdyn = "default", True
+        elif graphs:
+            warnings.warn("torch.compile disables CUDA Graphs.", stacklevel=2)
+        if not graphs or comp:
+            graphs, mgraphs = False, DEFAULT_MAX_CUDA_GRAPHS
         key = (str(prec).lower(), comp, cmode, cdyn, graphs, mgraphs, triton)
-        sampler = self._fast_samplers.get(key)
-        if sampler is None:
+        with inference_lock:
+            if key in self._fast_samplers:
+                self._fast_samplers.move_to_end(key)
+                return self._fast_samplers[key]
+            if len(self._fast_samplers) >= _MAX_SAMPLER_VARIANTS:
+                self._fast_samplers.popitem(last=False)
             scale_coords = float(self.config.data.get("scale_coords", 1.0) or 1.0)
             sampler = FastDenseSampler(
                 self.model,
@@ -200,7 +217,9 @@ def load_model(
     }
     if "weights_only" in inspect.signature(Graph3DInterpolantModel.load_from_checkpoint).parameters:
         kwargs["weights_only"] = False
-    model = Graph3DInterpolantModel.load_from_checkpoint(str(ckpt), map_location=dev, **kwargs)
+    # Lightning constructs randomly initialized layers before restoring their weights.
+    with inference_lock:
+        model = Graph3DInterpolantModel.load_from_checkpoint(str(ckpt), map_location=dev, **kwargs)
     model.batch_preprocessor = preprocessor
     model = model.to(dev).eval()
     return LoadedModel(
@@ -221,15 +240,27 @@ def load_model(
 
 
 def seed_everything(seed: int | None, *, deterministic: bool = False) -> None:
-    """Set the Python, NumPy, and PyTorch random seeds (no-op if ``seed`` is ``None``)."""
+    """Set the RNGs when a seed is supplied and optionally enable deterministic algorithms."""
     if seed is not None:
         random.seed(seed)
         np.random.seed(seed)
         torch.manual_seed(seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
-    if deterministic:
+    if deterministic and not torch.are_deterministic_algorithms_enabled():
         torch.use_deterministic_algorithms(True, warn_only=True)
+
+
+@contextmanager
+def _sampling_context() -> Iterator[None]:
+    """Serialize seeding through graph replay and restore the caller's determinism policy."""
+    with inference_lock:
+        mode = torch.get_deterministic_debug_mode()
+        try:
+            yield
+        finally:
+            if torch.get_deterministic_debug_mode() != mode:
+                torch.set_deterministic_debug_mode(mode)
 
 
 def iter_sampled_batches(
@@ -245,6 +276,12 @@ def iter_sampled_batches(
     if loaded is None:
         raise ValueError("A model is required for neural sampling")
     steps = loaded.default_steps if steps is None else int(steps)
+    if steps < 1:
+        raise ValueError("steps must be at least 1.")
+    if not loaded.is_flow_model and steps != loaded.default_steps:
+        raise ValueError(
+            f"Discrete diffusion checkpoints require steps={loaded.default_steps} (got {steps})."
+        )
     model = loaded.model
     for batch in loader:
         if model is None:
@@ -259,6 +296,7 @@ def iter_sampled_batches(
         yield batch, convert_coords_to_np(sample)
 
 
+@_sampling_context()
 def generate_conformers(
     smiles: str | Chem.Mol | Iterable[str | Chem.Mol],
     n_conformers: int | Sequence[int] = 10,
@@ -288,7 +326,7 @@ def generate_conformers(
 ) -> list[Chem.Mol]:
     """Sample conformers and return one RDKit molecule per input SMILES/Mol, in input order.
 
-    Supports both single SMILES (or pre-validated ``Chem.Mol``) and arbitrary heterogeneous
+    Supports both single SMILES (or an RDKit ``Chem.Mol``) and arbitrary heterogeneous
     batches with different atom counts. ``n_conformers`` may be an integer or a per-item
     sequence.
 
@@ -330,7 +368,7 @@ def generate_conformers(
         mols: list[Chem.Mol] = []
         for item in items:
             if isinstance(item, Chem.Mol):
-                mols.append(Chem.Mol(item))
+                mols.append(featurize.prepare_rdkit_molecule(item, add_hs=add_hs))
             else:
                 mols.append(featurize.prepare_molecule(item, add_hs=add_hs)[0])
         unique_data_list = featurize.mols_to_data_list(
@@ -412,11 +450,6 @@ def generate_conformers(
                     n_failed[mol_idx] += 1
     else:
         # Legacy PyG DataLoader fallback (e.g., fast=False or non-MegaFNV3Conf backbone).
-        if not loaded.is_flow_model and steps is not None and int(steps) != loaded.default_steps:
-            raise ValueError(
-                f"Discrete diffusion checkpoints require steps={loaded.default_steps} (got {steps}); "
-                "use a flow-matching model such as 'loqi_flow_v1.1.0' for variable step counts."
-            )
         if isinstance(n_confs_per_mol, int):
             with featurize.legacy_stereo_perception():
                 data_list = featurize.mols_to_data_list(
@@ -447,7 +480,8 @@ def generate_conformers(
             shuffle=False,
             target_molecule_size=TARGET_MOLECULE_SIZE,
         )
-        total_batches = len(loader)
+        # AdaptiveBatchSampler.__len__ is an upper bound. This loader never shuffles.
+        total_batches = sum(1 for _ in loader.batch_sampler) if on_batch is not None else 0
         for batch_idx, (batch, coords_list) in enumerate(iter_sampled_batches(loaded, loader, steps=steps), start=1):
             for mol_idx, coords in zip(batch.mol_idx.tolist(), coords_list, strict=True):
                 if np.isfinite(coords).all():

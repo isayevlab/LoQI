@@ -16,6 +16,7 @@ from torch_geometric.loader import DataLoader
 from megalodon.data.adaptive_dataloader import AdaptiveBatchSampler
 from megalodon.data.chemistry import FULL_ATOM_ENCODER as full_atom_encoder
 from megalodon.data.stereo import add_stereo_bonds
+from megalodon.inference.runtime import inference_lock
 from megalodon.inference.validation import (
     SUPPORTED_ELEMENTS,
     _check_mol_compatibility,
@@ -38,6 +39,7 @@ __all__ = [
     "mol_to_data",
     "mols_to_data_list",
     "prepare_molecule",
+    "prepare_rdkit_molecule",
 ]
 
 
@@ -47,12 +49,13 @@ def legacy_stereo_perception(enabled: bool = True) -> Iterator[None]:
 
     Restore the previous setting when the context exits.
     """
-    previous = Chem.GetUseLegacyStereoPerception()
-    Chem.SetUseLegacyStereoPerception(enabled)
-    try:
-        yield
-    finally:
-        Chem.SetUseLegacyStereoPerception(previous)
+    with inference_lock:
+        previous = Chem.GetUseLegacyStereoPerception()
+        Chem.SetUseLegacyStereoPerception(enabled)
+        try:
+            yield
+        finally:
+            Chem.SetUseLegacyStereoPerception(previous)
 
 
 def mol_to_data(
@@ -166,6 +169,22 @@ def _parse_supported_smiles(smiles: str, add_hs: bool):
         return None, None, compatibility_error, None
     warning = "Disconnected fragments detected. Proceeding in permissive mode (experimental for dimers/multimers)."
     return mol_checked, canonical, None, warning
+
+
+def prepare_rdkit_molecule(mol: Chem.Mol, *, add_hs: bool = True) -> Chem.Mol:
+    """Validate a copy in place to preserve atom indices, stereo and input properties."""
+    if not mol.GetNumAtoms():
+        raise ValueError("Empty RDKit molecule.")
+    copy = Chem.Mol(mol)
+    Chem.SanitizeMol(copy)
+    if add_hs:
+        copy = Chem.AddHs(copy, addCoords=bool(copy.GetNumConformers()))
+    error = _check_mol_compatibility(copy)
+    if error:
+        raise ValueError(error)
+    if len(Chem.GetMolFrags(copy)) > 1:
+        warnings.warn("Disconnected fragments detected. Proceeding in permissive mode.", stacklevel=2)
+    return copy
 
 
 def prepare_molecule(smiles: str, add_hs: bool = True) -> tuple[Chem.Mol, str]:

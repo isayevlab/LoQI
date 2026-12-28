@@ -65,3 +65,23 @@ def test_cli_sample_writes_sdf(loaded, tmp_path):
     assert all(m.GetNumAtoms() == 9 for m in records)
     assert [m.GetIntProp("loqi_conformer_id") for m in records] == [0, 1]
     assert records[0].GetProp("_Name") == "CCO"
+
+
+def test_shared_checkpoint_seeded_concurrency_and_progress(loaded):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def run(seed):
+        mol = generate_conformers("CCO", 2, model=loaded, seed=seed, steps=2)[0]
+        return np.stack([conf.GetPositions() for conf in mol.GetConformers()])
+
+    seeds = [41, 49]
+    serial = [run(seed) for seed in seeds]
+    assert not np.allclose(*serial)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        parallel = list(pool.map(run, seeds))
+    for expected, actual in zip(serial, parallel, strict=True):
+        np.testing.assert_allclose(actual, expected, atol=1e-5)
+
+    batches = []
+    generate_conformers("CCO", 3, model=loaded, fast=False, steps=1, on_batch=lambda *args: batches.append(args))
+    assert batches == [(1, 1, 3)]

@@ -15,6 +15,7 @@ import torch
 from rdkit import Chem
 
 from loqi.api import resolve_device
+from megalodon.inference.validation import _check_mol_compatibility
 from megalodon.metrics.molecule_metrics_aimnet2 import (
     Forces,
     MoleculeAIMNet2Metrics,
@@ -34,6 +35,7 @@ __all__ = [
     "relax_conformers",
     "select_unique_irmsd",
     "sort_conformers_by_energy",
+    "validate_relaxation_inputs",
 ]
 
 
@@ -99,6 +101,8 @@ def sort_conformers_by_energy(
     Non-finite energies (``NaN``/``inf``) are placed last and excluded if ``energy_window``
     is set. Returns ``(sorted_mol, sorted_energies, original_indices)``.
     """
+    if energy_window is not None and (not math.isfinite(energy_window) or energy_window < 0):
+        raise ValueError("energy_window must be finite and non-negative.")
     confs = list(mol.GetConformers())
     if len(confs) != len(energies):
         raise ValueError(f"Conformer count ({len(confs)}) does not match energy count ({len(energies)}).")
@@ -120,9 +124,8 @@ def sort_conformers_by_energy(
     kept: list[int] = []
     for idx in order:
         e = float(energies[idx])
-        if energy_window is not None and min_e is not None:
-            if not math.isfinite(e) or (e - min_e) > float(energy_window):
-                continue
+        if energy_window is not None and (min_e is None or not math.isfinite(e) or (e - min_e) > energy_window):
+            continue
         kept.append(idx)
     if top_k is not None:
         if top_k < 1:
@@ -138,6 +141,20 @@ def sort_conformers_by_energy(
         out.AddConformer(conf, assignId=False)
         out_energies.append(float(energies[old_idx]))
     return out, out_energies, kept
+
+
+def validate_relaxation_inputs(molecules: Sequence[Chem.Mol], *, bundled: bool = True) -> None:
+    """Require complete 3D structures. Never invent coordinates for missing hydrogens."""
+    for idx, source in enumerate(molecules, start=1):
+        mol = Chem.Mol(source)
+        if not mol.GetNumConformers() or not is_valid(mol):
+            continue  # The relaxation pipeline handles skipped records separately.
+        if any(not conf.Is3D() for conf in mol.GetConformers()):
+            raise ValueError(f"AIMNet2 requires 3D coordinates for molecule {idx}.")
+        if any(atom.GetTotalNumHs() for atom in mol.GetAtoms()):
+            raise ValueError(f"AIMNet2 requires explicit hydrogens with 3D coordinates for molecule {idx}.")
+        if bundled and (error := _check_mol_compatibility(mol)):
+            raise ValueError(f"AIMNet2 molecule {idx}: {error}")
 
 
 def relax_conformers(
@@ -158,7 +175,7 @@ def relax_conformers(
     or when accurate relative conformer energies are needed.
 
     Args:
-        molecules: Sequence of single- or multi-conformer RDKit molecules.
+        molecules: Sequence of 3D RDKit molecules with explicit hydrogen coordinates.
         fmax: FIRE force threshold in eV/A (default: ``0.05``).
         max_nstep: Maximum FIRE steps per conformer (default: ``250``).
         batch_size: Batch size for AIMNet2 FIRE evaluation (default: ``64``).
@@ -177,6 +194,7 @@ def relax_conformers(
         empty_stats = RelaxationStats(0.0, float("nan"), float("nan"), float("nan"), 0, 0, 0)
         return ([], [], empty_stats) if return_stats else ([], [])
 
+    validate_relaxation_inputs(molecules, bundled=model_path is None)
     dev = resolve_device(device)
     mpath = Path(model_path) if model_path is not None else default_aimnet2_model_path()
     metrics = _build_aimnet_metrics(
@@ -192,9 +210,8 @@ def relax_conformers(
     owners: list[tuple[int, int]] = []
     for mol_idx, mol in enumerate(molecules):
         for conf_pos, conf in enumerate(mol.GetConformers()):
-            single = Chem.Mol(mol)
-            single.RemoveAllConformers()
-            single.AddConformer(Chem.Conformer(conf), assignId=True)
+            single = Chem.Mol(mol, confId=conf.GetId())
+            single.GetConformer().SetId(0)
             flat_mols.append(single)
             owners.append((mol_idx, conf_pos))
 
@@ -230,7 +247,10 @@ def relax_conformers(
     for (mol_idx, _), fm, ok in zip(owners, flat_mols, valid_flags, strict=True):
         if ok:
             opt_m, e_kcal = next(opt_iter)
-            conf = Chem.Conformer(opt_m.GetConformer(0))
+            # Optimizers may discard RDKit conformer properties. Carry the
+            # original record forward, replacing only its coordinates.
+            conf = Chem.Conformer(fm.GetConformer())
+            conf.SetPositions(opt_m.GetConformer().GetPositions())
             conf.SetId(relaxed_out[mol_idx].GetNumConformers())
             relaxed_out[mol_idx].AddConformer(conf, assignId=False)
             energies_per_mol[mol_idx].append(float(e_kcal))
