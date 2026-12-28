@@ -1,12 +1,21 @@
-.idea
+# Editor and environment files
+.idea/
+/.vscode/
+/.venv/
+/.pytest_cache/
+/.ruff_cache/
+
+# Local datasets and generated results
 /scripts/results/
 /results/
 /resutls/
-/.vscode/
 /data/
 /sdfs/
 outputs/
 
+# Local AIMNet2 weights and checksums. The bundled .jpt stays tracked.
+/src/megalodon/metrics/aimnet2/cpcm_model/*.pt
+/src/megalodon/metrics/aimnet2/cpcm_model/*.pt.sha256
 
 # Convert checkpoint scripts (keep local but don't track in git)
 scripts/convert_checkpoint.py
