@@ -82,33 +82,29 @@ def clone_cfg(cfg):
 
 @st.cache_resource
 def load_model(selected_model_type, config_only=False):
-    """Load model and config for selected model type."""
-    if selected_model_type == "Flow Matching v1.1.0":
-        config_path = ROOT / "scripts/conf/loqi/loqi_flow.yaml"
-        ckpt_path = ROOT / "data/loqi_flow_v1.1.0.ckpt"
-        if not ckpt_path.is_file() and not config_only:
-            from loqi.registry import checkpoint_path
-            ckpt_path = checkpoint_path("loqi_flow_v1.1.0")
-    elif selected_model_type == "Flow Matching":
-        config_path = ROOT / "scripts/conf/loqi/loqi_flow.yaml"
-        ckpt_path = ROOT / "data/loqi_flow.ckpt"
-    else:
-        config_path = ROOT / "scripts/conf/loqi/loqi.yaml"
-        ckpt_path = ROOT / "data/loqi.ckpt"
+    """Load model and config for selected model type, auto-downloading via loqi.registry if needed."""
+    model_map = {
+        "Flow Matching v1.1.0": ("loqi_flow_v1.1.0", "loqi_flow.yaml", ROOT / "data/loqi_flow_v1.1.0.ckpt"),
+        "Flow Matching": ("loqi_flow", "loqi_flow.yaml", ROOT / "data/loqi_flow.ckpt"),
+        "Diffusion": ("loqi", "loqi.yaml", ROOT / "data/loqi.ckpt"),
+    }
+    registry_name, bundled_cfg, local_ckpt = model_map.get(
+        selected_model_type, model_map["Diffusion"]
+    )
+    from loqi.api import load_config
+    from loqi.registry import checkpoint_path
 
-    cfg = OmegaConf.load(config_path)
-    dataset_root = ROOT / "data/chembl3d_stereo"
-    cfg.data.dataset_root = str(dataset_root)
-    cfg.sample.node_distribution = str(dataset_root / "processed/train_n_h.pickle")
+    cfg = load_config(bundled_cfg)
     if cfg.evaluation.energy_metrics_args is None:
         cfg.evaluation.energy_metrics_args = OmegaConf.create({})
     cfg.evaluation.energy_metrics_args.model_path = str(
         ROOT / "src/megalodon/metrics/aimnet2/cpcm_model/wb97m_cpcms_v2_0.jpt"
     )
     if config_only:
-        return None,cfg
-    batch_preprocessor = BatchPreProcessor(cfg.data.aug_rotations, cfg.data.scale_coords)
+        return None, cfg
 
+    ckpt_path = local_ckpt if local_ckpt.is_file() else checkpoint_path(registry_name)
+    batch_preprocessor = BatchPreProcessor(cfg.data.aug_rotations, cfg.data.scale_coords)
     model = Graph3DInterpolantModel.load_from_checkpoint(
         str(ckpt_path),
         loss_params=cfg.loss,
@@ -122,6 +118,18 @@ def load_model(selected_model_type, config_only=False):
     return model.to(device).eval(), cfg
 
 
+@st.cache_resource
+def _load_aimnet_metrics(aimnet_path: str, batchsize: int, device: str):
+    """Cache the TorchScript AIMNet2 model across Streamlit runs."""
+    return MoleculeAIMNet2Metrics(
+        model_path=aimnet_path,
+        batchsize=batchsize,
+        opt_metrics=True,
+        opt_params={},
+        device=device,
+    )
+
+
 def evaluate_energies(molecules, cfg, fmax, max_nstep) -> OptimizationResult:
     """Evaluate energies with AIMNet2 optimization."""
     aimnet_path = cfg.evaluation.energy_metrics_args.model_path
@@ -131,13 +139,8 @@ def evaluate_energies(molecules, cfg, fmax, max_nstep) -> OptimizationResult:
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     aimnet_batchsize = int(getattr(cfg.evaluation.energy_metrics_args, "batchsize", 100))
-    energy_metrics = MoleculeAIMNet2Metrics(
-        model_path=str(aimnet_path),
-        batchsize=aimnet_batchsize,
-        opt_metrics=True,
-        opt_params={"fmax": float(fmax), "max_nstep": int(max_nstep)},
-        device=device,
-    )
+    energy_metrics = _load_aimnet_metrics(str(aimnet_path), aimnet_batchsize, device)
+    energy_metrics.opt_params = {"fmax": float(fmax), "max_nstep": int(max_nstep)}
 
     try:
         metrics, _, opt_mols, opt_energies = energy_metrics(
@@ -403,9 +406,17 @@ def render_generation_results(result_data, smiles: str) -> None:
         single_energy,
         energy_stats["min_energy"] if energy_stats is not None else None,
     )
-    is_preserved = energy_stats is not None and energy_stats["has_preserved_conformers"]
-    suffix = "_best_preserved.sdf" if is_preserved else "_displayed.sdf"
-    label = "📥 Download Best Preserved Conformer (SDF)" if is_preserved else "📥 Download Displayed Conformer (SDF)"
+    is_best_preserved = (
+        energy_stats is not None
+        and energy_stats["has_preserved_conformers"]
+        and display_idx == energy_stats["preserved_min_idx"]
+    )
+    suffix = "_best_preserved.sdf" if is_best_preserved else f"_conformer_{display_idx + 1}.sdf"
+    label = (
+        "📥 Download Best Preserved Conformer (SDF)"
+        if is_best_preserved
+        else f"📥 Download Displayed Conformer #{display_idx + 1} (SDF)"
+    )
     st.download_button(
         label=label,
         data=displayed_sdf_content,
@@ -513,14 +524,7 @@ if generate_button and smiles:
 
         if energies_kcal is not None:
             energy_stats = get_energy_statistics(energies_kcal, topology_results_display, stereo_results_display)
-            if energy_stats["has_preserved_conformers"]:
-                display_idx = energy_stats["preserved_min_idx"]
-                display_type = "Lowest Energy Preserved"
-            else:
-                display_idx = energy_stats["min_idx"]
-                display_type = "Best of Generated (Overall)"
         else:
-            energy_stats = None
             energy_stats = None
 
         st.session_state.generated_results = {

@@ -59,7 +59,7 @@ def _load_model(ckpt_path: Path, node_dist_path: Path):
     sp_new = OmegaConf.create(sp_dict)
 
     model = Graph3DInterpolantModel.load_from_checkpoint(
-        str(ckpt_path), sampling_params=sp_new,
+        str(ckpt_path), sampling_params=sp_new, weights_only=False,
     )
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = model.to(device).eval()
@@ -107,9 +107,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="Directory to write <inchikey>.conformers.sdf into.")
     p.add_argument("--n_confs", type=int, default=10,
                    help="Conformers per SMILES (default 10).")
-    p.add_argument("--ckpt", type=Path,
-                   default=LOQI_ROOT / "data" / "loqi.ckpt",
-                   help="LoQI checkpoint path.")
+    p.add_argument("--ckpt", type=str,
+                   default="loqi_flow_v1.1.0",
+                   help="Registered LoQI model name or local checkpoint path (default: loqi_flow_v1.1.0).")
     p.add_argument("--node_dist", type=Path,
                    default=LOQI_ROOT / "data" / "chembl3d_stereo" /
                            "processed" / "train_n_h.pickle",
@@ -132,11 +132,15 @@ def main(argv: list[str] | None = None) -> int:
         torch.cuda.manual_seed_all(args.seed)
     torch.use_deterministic_algorithms(True, warn_only=True)
 
+    from loqi.registry import checkpoint_path
+
     if not args.input.is_file():
         print(f"ERROR: --input {args.input} not a file", file=sys.stderr)
         return 2
-    if not args.ckpt.is_file():
-        print(f"ERROR: --ckpt {args.ckpt} not found", file=sys.stderr)
+    try:
+        resolved_ckpt = checkpoint_path(args.ckpt)
+    except FileNotFoundError as exc:
+        print(f"ERROR: --ckpt {exc}", file=sys.stderr)
         return 2
     if not args.node_dist.is_file():
         print(f"ERROR: --node_dist {args.node_dist} not found", file=sys.stderr)
@@ -148,9 +152,9 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --input must be a JSON list", file=sys.stderr)
         return 2
 
-    print(f"[loqi_shim] loading {args.ckpt.name} ...", flush=True)
+    print(f"[loqi_shim] loading {resolved_ckpt.name} ...", flush=True)
     t0 = time.perf_counter()
-    model, cfg, device = _load_model(args.ckpt, args.node_dist)
+    model, cfg, device = _load_model(resolved_ckpt, args.node_dist)
     print(f"[loqi_shim] loaded in {time.perf_counter() - t0:.1f}s on {device}", flush=True)
 
     # Output sidecar: per-input record, success/fail status + sdf path.

@@ -139,7 +139,7 @@ def compute_distance(pairs, agg_idx, compute_function):
 
 def prepare_for_aimnet(rdkit_molecules, device="cpu"):
     """
-    Prepare RDKit molecules for AIMNet2.
+    Prepare RDKit molecules for AIMNet2 using a single bulk host-to-device copy.
 
     Args:
         rdkit_molecules (list): List of RDKit molecule objects.
@@ -148,83 +148,81 @@ def prepare_for_aimnet(rdkit_molecules, device="cpu"):
     Returns:
         dict: AIMNet2 input tensors.
     """
-    coord = [mol.GetConformer().GetPositions().tolist() for mol in rdkit_molecules]
-    max_n_atoms = max((len(c) for c in coord), default=0)
+    n_mols = len(rdkit_molecules)
+    if n_mols == 0:
+        return {
+            "coord": torch.zeros((0, 0, 3), device=device, dtype=torch.float32),
+            "numbers": torch.zeros((0, 0), device=device, dtype=torch.long),
+            "charge": torch.zeros((0,), device=device, dtype=torch.long),
+        }
 
-    coordinates = torch.zeros((len(rdkit_molecules), max_n_atoms, 3), device=device)
-    atoms = torch.full((len(rdkit_molecules), max_n_atoms), 0, device=device, dtype=torch.long)
-    charges = torch.tensor([Chem.GetFormalCharge(mol) for mol in rdkit_molecules], device=device,
-                           dtype=torch.long)
+    coords_list = [np.asarray(mol.GetConformer().GetPositions(), dtype=np.float32) for mol in rdkit_molecules]
+    max_n_atoms = max(c.shape[0] for c in coords_list)
 
-    for idx, mol in enumerate(rdkit_molecules):
-        n_atoms = len(coord[idx])
-        coordinates[idx, :n_atoms] = torch.tensor(coord[idx], device=device)
-        atoms[idx, :n_atoms] = torch.tensor([atom.GetAtomicNum() for atom in mol.GetAtoms()],
-                                            device=device)
+    coordinates = np.zeros((n_mols, max_n_atoms, 3), dtype=np.float32)
+    atoms = np.zeros((n_mols, max_n_atoms), dtype=np.int64)
+    charges = np.empty((n_mols,), dtype=np.int64)
 
-    return {"coord": coordinates, "numbers": atoms, "charge": charges}
+    for idx, (mol, pos) in enumerate(zip(rdkit_molecules, coords_list)):
+        n_atoms = pos.shape[0]
+        coordinates[idx, :n_atoms] = pos
+        atoms[idx, :n_atoms] = [atom.GetAtomicNum() for atom in mol.GetAtoms()]
+        charges[idx] = Chem.GetFormalCharge(mol)
+
+    return {
+        "coord": torch.from_numpy(coordinates).to(device),
+        "numbers": torch.from_numpy(atoms).to(device),
+        "charge": torch.from_numpy(charges).to(device),
+    }
 
 
-def prepare_for_aimnet_chunked(rdkit_molecules, device="cpu", chunked=True, min_chunk_size=1000):
+def prepare_for_aimnet_chunked(
+    rdkit_molecules,
+    device="cpu",
+    chunked=True,
+    min_chunk_size=64,
+    max_size_spread=16,
+):
     """
     Prepare RDKit molecules for AIMNet2.
 
-    If chunked=True, molecules are grouped into batches with the same number of atoms,
-    and the original ordering indices are returned for each batch.
-    
-    Small chunks (below min_chunk_size) are merged with the closest chunk in terms of molecule size.
-
-    Args:
-        rdkit_molecules (list): List of RDKit molecules.
-        device (str): Device for tensors ('cpu' or 'cuda').
-        chunked (bool): Whether to batch molecules of the same size together.
-        min_chunk_size (int): Minimum number of molecules per batch. Small chunks are merged.
-
-    Returns:
-        tuple:
-            - list of dicts: AIMNet2 input tensors for each batch.
-            - list of lists: Indices of molecules in the original list corresponding to each batch.
+    If chunked=True, molecules are sorted by atom count and grouped into narrow
+    size buckets (width <= ``max_size_spread``) so small molecules are never
+    padded to large molecules across thousands of optimization steps.
     """
-
     if not rdkit_molecules:
         return [], []
     if not chunked:
         return [list(range(len(rdkit_molecules)))], [prepare_for_aimnet(rdkit_molecules, device)]
 
-    # Get the number of atoms in each molecule
-    idx2num = [(idx, mol.GetNumAtoms()) for idx, mol in enumerate(rdkit_molecules)]
-    
-    # Group molecules by size
     size_to_molecules = {}
-    for idx, num_atoms in idx2num:
-        size_to_molecules.setdefault(num_atoms, []).append(idx)
+    for idx, mol in enumerate(rdkit_molecules):
+        size_to_molecules.setdefault(mol.GetNumAtoms(), []).append(idx)
 
-    # Sort chunk sizes by molecule size
     sorted_sizes = sorted(size_to_molecules.keys())
-
-    # Merge small chunks
     merged_chunks = []
     current_chunk = []
+    current_min_size = None
 
     for size in sorted_sizes:
-        current_chunk.extend(size_to_molecules[size])
-        if len(current_chunk) >= min_chunk_size:
+        if current_chunk and (
+            len(current_chunk) >= min_chunk_size
+            or (max_size_spread is not None and (size - current_min_size) > max_size_spread)
+        ):
             merged_chunks.append(current_chunk)
             current_chunk = []
+            current_min_size = None
+        if current_min_size is None:
+            current_min_size = size
+        current_chunk.extend(size_to_molecules[size])
 
-    # Add any remaining molecules to the last chunk
     if current_chunk:
-        if merged_chunks:
-            merged_chunks[-1].extend(current_chunk)
-        else:
-            merged_chunks.append(current_chunk)
+        merged_chunks.append(current_chunk)
 
-    # Prepare AIMNet input tensors for each batch
-    aimnet_batches = []
-    for chunk in merged_chunks:
-        molecules = [rdkit_molecules[idx] for idx in chunk]
-        aimnet_batches.append(prepare_for_aimnet(molecules, device))
-
+    aimnet_batches = [
+        prepare_for_aimnet([rdkit_molecules[idx] for idx in chunk], device)
+        for chunk in merged_chunks
+    ]
     return merged_chunks, aimnet_batches
 
 
@@ -291,7 +289,7 @@ class MoleculeAIMNet2Metrics:
     """
 
     def __init__(self, model_path, batchsize, opt_metrics=False, device="cpu", opt_params=None,
-                 chunked=False):
+                 chunked=True):
         self.model = Forces(load_aimnet2_module(model_path, device=device)).to(device).eval()
         self.opt_metrics = opt_metrics
         self.opt_params = opt_params or {}
@@ -310,8 +308,17 @@ class MoleculeAIMNet2Metrics:
         Returns:
             dict: Computed metrics.
         """
+        prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+        prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
+        try:
+            return self._evaluate_impl(molecules, reference_molecules, return_molecules)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+
+    def _evaluate_impl(self, molecules, reference_molecules=None, return_molecules=False):
         valid = [is_valid(mol) for mol in molecules]
         valid_molecules = [mol for mol, val in zip(molecules, valid) if val]
 
@@ -327,7 +334,10 @@ class MoleculeAIMNet2Metrics:
                 return metrics, []
             return metrics
 
-        aimnet2_idxs, aimnet2_chunks = prepare_for_aimnet_chunked(valid_molecules, device=self.device)
+        chunked = getattr(self, "chunked", True)
+        aimnet2_idxs, aimnet2_chunks = prepare_for_aimnet_chunked(
+            valid_molecules, device=self.device, chunked=chunked
+        )
 
 
         energy, max_forces = torch.zeros(len(valid_molecules), device=self.device, dtype=torch.double), torch.zeros(len(valid_molecules), device=self.device, dtype=torch.float)
@@ -348,7 +358,9 @@ class MoleculeAIMNet2Metrics:
         ref_forces = None
 
         if reference_molecules is not None:
-            aimnet2_idxs_ref, aimnet2_chunks_ref = prepare_for_aimnet_chunked(reference_molecules, device=self.device)
+            aimnet2_idxs_ref, aimnet2_chunks_ref = prepare_for_aimnet_chunked(
+                reference_molecules, device=self.device, chunked=chunked
+            )
             ref_energy = torch.zeros(len(valid_molecules), device=self.device, dtype=torch.double)
 
             for chunk, chunk_idxs in zip(aimnet2_chunks_ref, aimnet2_idxs_ref):
@@ -442,7 +454,7 @@ class MoleculeAIMNet2Metrics:
                 conformer = mol.GetConformer()
                 for i in range(mol.GetNumAtoms()):
                     conformer.SetAtomPosition(i, res_coord[idx_conf, i].tolist())
-            idxs = torch.tensor(chunk_idxs, dtype=torch.long)
+            idxs = torch.tensor(chunk_idxs, dtype=torch.long, device=self.device)
             opt_converged[idxs] = converged
             opt_energy[idxs] = res_energy
             opt_n_steps[idxs] = n_steps
@@ -453,9 +465,19 @@ class MoleculeAIMNet2Metrics:
         angle_diff = compute_distance(pairs, 2, compute_bond_angles_diff)
         torsion_diff = compute_distance(pairs, 3, compute_torsion_angles_diff)
 
-        topology_mask = torch.tensor([check_topology_wrapper(mol) for mol in opt_molecules],
-                                     dtype=torch.bool)
-        energy_drop = (energy - opt_energy)[topology_mask] * ev2kcalpermol
+        topology_mask = torch.tensor(
+            [check_topology_wrapper(mol) for mol in opt_molecules],
+            dtype=torch.bool,
+            device=self.device,
+        )
+        has_preserved = bool(topology_mask.any().item())
+        if has_preserved:
+            energy_drop = (energy - opt_energy)[topology_mask] * ev2kcalpermol
+            avg_energy_drop = energy_drop.mean().item()
+            median_energy_drop = torch.median(energy_drop).item()
+        else:
+            avg_energy_drop = float("nan")
+            median_energy_drop = float("nan")
         metrics.update({
             "opt_converged": opt_converged.float().mean().item(),
             # opt_converged stores 0/1 flags, not positional indices.
@@ -467,19 +489,23 @@ class MoleculeAIMNet2Metrics:
                 else 0.0
             ),
             "preserved_topology": topology_mask.float().mean().item(),
-            "opt_avg_energy_drop": energy_drop.mean().item(),
-            "opt_median_energy_drop": torch.median(energy_drop).item(),
+            "opt_avg_energy_drop": avg_energy_drop,
+            "opt_median_energy_drop": median_energy_drop,
             "opt_bond_lengths_diff": bond_diff,
             "opt_bond_angles_diff": angle_diff,
             "opt_dihedrals_diff": torsion_diff,
         })
 
         if ref_energy is not None:
-            metrics["opt_median_relative_energy"] = torch.median(
-                (opt_energy - ref_energy)[topology_mask]*ev2kcalpermol).item()
-            
-            metrics["opt_min_conformers"] = ((opt_energy - ref_energy)[topology_mask]*ev2kcalpermol < 0.1).sum().item() / len(valid_molecules)
-            metrics["opt_better_min_conformers"] =  ((opt_energy - ref_energy)[topology_mask]*ev2kcalpermol < -0.1).sum().item() / len(valid_molecules)
+            if has_preserved:
+                rel_opt = (opt_energy - ref_energy)[topology_mask] * ev2kcalpermol
+                metrics["opt_median_relative_energy"] = torch.median(rel_opt).item()
+                metrics["opt_min_conformers"] = (rel_opt < 0.1).sum().item() / len(valid_molecules)
+                metrics["opt_better_min_conformers"] = (rel_opt < -0.1).sum().item() / len(valid_molecules)
+            else:
+                metrics["opt_median_relative_energy"] = float("nan")
+                metrics["opt_min_conformers"] = 0.0
+                metrics["opt_better_min_conformers"] = 0.0
         return valid_molecules, opt_molecules, opt_energy
 
     @staticmethod

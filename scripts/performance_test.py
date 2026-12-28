@@ -98,14 +98,17 @@ def write_sdf_set(dataset, selected_indices, outdir: Path):
     return manifest_path
 
 
-def load_model(cfg_path: Path, ckpt_path: Path, n_steps: int):
+def load_model(cfg_path: Path, ckpt_name_or_path: str | Path, n_steps: int):
+    from loqi.registry import checkpoint_path
+
+    ckpt_path = checkpoint_path(ckpt_name_or_path)
     cfg = OmegaConf.load(str(cfg_path))
     model = Graph3DInterpolantModel.load_from_checkpoint(
         str(ckpt_path),
         loss_params=cfg.loss,
         interpolant_params=cfg.interpolant,
         sampling_params=cfg.sample,
-        batch_preporcessor=BatchPreProcessor(cfg.data.aug_rotations, cfg.data.scale_coords),
+        batch_preprocessor=BatchPreProcessor(cfg.data.aug_rotations, cfg.data.scale_coords),
         weights_only=False,
     )
     cfg.interpolant.timesteps = int(n_steps)
@@ -179,7 +182,7 @@ def benchmark_manifest(
                 data_list = sc.mols_to_data_list([mol], n_confs=n_confs, use_3d_input=True)
                 loader = sc.build_sampling_loader(
                     data_list=data_list,
-                    sample_batch_size=gen_batch_size,
+                    batch_size=gen_batch_size,
                     atom_aware_batching=atom_aware_batching,
                     shuffle=shuffle,
                     target_molecule_size=target_molecule_size,
@@ -269,8 +272,8 @@ def main():
     parser.add_argument("--outdir", type=Path, default=Path("outputs/performance_test"))
     parser.add_argument("--prepare_only", action="store_true")
 
-    parser.add_argument("--config", type=Path, default=Path("scripts/conf/loqi/loqi.yaml"))
-    parser.add_argument("--ckpt", type=Path, default=Path("data/loqi.ckpt"))
+    parser.add_argument("--config", type=Path, default=Path("scripts/conf/loqi/loqi_flow.yaml"))
+    parser.add_argument("--ckpt", type=str, default="loqi_flow_v1.1.0")
     parser.add_argument("--n_steps", type=int, default=25)
     parser.add_argument("--n_confs", type=int, default=100)
     parser.add_argument("--generation_batch_size", type=int, default=1)

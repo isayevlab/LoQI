@@ -15,12 +15,13 @@ def test_sample_parser_defaults_and_repeatable_smiles():
     assert args.smiles == ["CCO", "c1ccccc1"]
     assert args.n_confs == 3
     assert args.output == Path("out.sdf")
-    assert args.model == "loqi"
+    assert args.model == "loqi_flow_v1.1.0"
     assert args.device is None
     assert args.seed == 42
     assert args.steps is None
     assert args.batch_atoms is None
     assert args.add_hs is True
+    assert args.c_chirality is False
     assert args.input is None
 
 
@@ -43,12 +44,13 @@ def test_sample_parser_options():
             "--batch-atoms",
             "1000",
             "--no-add-hs",
+            "--c-chirality",
         ]
     )
     assert args.input == Path("mols.smi")
     assert args.model == "loqi_flow"
     assert args.device == "cpu"
-    assert (args.seed, args.steps, args.batch_atoms, args.add_hs) == (1, 50, 1000, False)
+    assert (args.seed, args.steps, args.batch_atoms, args.add_hs, args.c_chirality) == (1, 50, 1000, False, True)
 
 
 def test_sample_requires_output():
@@ -66,7 +68,7 @@ def test_download_parser():
     assert args.command == "download"
     assert args.model == "loqi_flow"
     assert args.cache_dir == Path("/tmp/c")
-    assert build_parser().parse_args(["download"]).model == "loqi"
+    assert build_parser().parse_args(["download"]).model == "loqi_flow_v1.1.0"
 
 
 def test_download_unknown_model_exits_2(capsys):

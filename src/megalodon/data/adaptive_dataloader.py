@@ -111,26 +111,30 @@ class AdaptiveBatchSampler(DynamicBatchSampler):
                     window_indices.append(indices[new_pointer])
                 new_pointer += 1
 
-            # If no indices are collected, continue to the next iteration
+            # If no indices are collected, advance pointer so oversized trailing graphs cannot loop forever
             if len(window_indices) == 0:
+                pointer = new_pointer
                 continue
 
             # Get the sizes of graphs in the window
             graph_sizes = torch.tensor([self.dataset[idx].num_nodes for idx in window_indices])
 
-            # Randomly choose a size to determine the max size for this batch
-            random = torch.randint(0, len(graph_sizes), size=(1,)).item()
+            # Choose a pivot size to determine the max size for this batch
+            if self.shuffle:
+                pivot_idx = torch.randint(0, len(graph_sizes), size=(1,)).item()
+            else:
+                pivot_idx = 0
             srted, argsort = torch.sort(graph_sizes)
-            max_size = min(max(graph_sizes), self.max_num_nodes, graph_sizes[random] + 5)
+            max_size = min(max(graph_sizes), self.max_num_nodes, graph_sizes[pivot_idx] + 5)
             max_size = max(max_size, 9)
 
             # Calculate effective batch size
             ebs = effective_batch_size(max_size, self.reference_batch_size, reference_size=self.reference_size)
             ebs = max(ebs, 1)  # Ensure that batch size is at least 1
 
-            # Determine which indices to keep based on the max size
+            # Determine which indices to keep based on the max size (at most ebs graphs)
             max_index = torch.nonzero(srted <= max_size).max().item()
-            min_index = max(0, max_index - ebs)
+            min_index = max(0, max_index + 1 - ebs)
             indices_to_keep = set(argsort[min_index : max_index + 1].tolist())
 
             # Add additional indices if the effective batch size is not reached

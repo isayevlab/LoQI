@@ -37,13 +37,13 @@ molecules, and improved stereochemistry conditioning for lowercase r/s ring cent
 stereo conditioning currently supports only tetrahedral centers with four explicit neighbors.
 
 Download [loqi_flow_v1.1.0.ckpt](https://drive.google.com/file/d/1UOxDPX6u0n6Ij6mvqaT6PVmEREeBjJcS/view?usp=sharing)
-to `data/loqi_flow_v1.1.0.ckpt`, or use the registered model name below for automatic download.
-The app defaults to
-**Flow Matching v1.1.0**; `scripts/sample_conformers.py` also defaults to this release.
-Legacy checkpoints remain available.
+to `data/loqi_flow_v1.1.0.ckpt`, or let LoQI download and verify it automatically.
+**`loqi_flow_v1.1.0`** is the default primary model across the Python API, `loqi` CLI,
+`scripts/sample_conformers.py`, and the Streamlit app. Legacy checkpoints (`loqi`,
+`loqi_flow`) remain available by name.
 
 ```bash
-loqi sample --smiles "CCO" --model loqi_flow_v1.1.0 --output confs.sdf
+loqi sample --smiles "CCO" --output confs.sdf
 ```
 
 <div align="center">
@@ -129,23 +129,32 @@ All molecule sizes use LoQI, including 2–4 atoms; there is no RDKit fallback.
 ```python
 from loqi import generate_conformers, load_model
 
-model = load_model("loqi_flow", device="cuda")
-molecules = generate_conformers("c1ccncc1", 50, model=model, seed=0, batch_atoms=2000)
+# Defaults to loqi_flow_v1.1.0 with fast dense GPU inference (BF16 on Ampere+ GPUs)
+model = load_model(device="cuda", compile_model=True)
+# Supports heterogeneous batches of different SMILES and sizes (and per-SMILES counts)
+molecules = generate_conformers(
+    ["CCO", "CC(=O)Oc1ccccc1C(=O)O", "c1ccncc1"],
+    n_conformers=20,
+    model=model,
+    seed=0,
+)
 ```
 
-`steps` defaults to 25; keep that value for diffusion checkpoints. Flow matching
-supports other step counts. Lower `batch_atoms` to reduce memory use; it is an
-adaptive budget at a reference size of 50 atoms, with a default of 7500.
+`steps` defaults to 25 (`loqi_flow_v1.1.0` and `loqi_flow` support variable step counts and
+`solver="euler"` or `"heun"`; keep `steps=25` for the legacy `loqi` diffusion checkpoint).
+Lower `batch_atoms` to reduce memory use; it is an adaptive budget at a reference size of
+50 atoms, with a default of 7500.
 
 ```bash
-loqi download --model loqi
+loqi download
 loqi sample --smiles "CCO" --n-confs 10 --output confs.sdf
-loqi sample --input molecules.smi --model loqi_flow --device cuda --output confs.sdf
+loqi sample --input molecules.smi --device cuda --compile --output confs.sdf
 ```
 
 The CLI skips invalid SMILES and writes one SDF record per conformer, with
-`loqi_model` and `loqi_conformer_id` properties. Use `--steps`, `--batch-atoms`,
-or `--no-add-hs` to adjust sampling.
+`loqi_model` and `loqi_conformer_id` properties. Use `--model`, `--steps`,
+`--batch-atoms`, `--c-chirality`, `--precision {auto,bf16,fp32}`, `--compile`,
+`--cuda-graphs`, `--solver {euler,heun}`, or `--no-add-hs` to adjust sampling.
 
 #### Stereochemistry
 
@@ -184,9 +193,9 @@ Apache-2.0 license and third-party notices in `megalodon_licence/`.
 ### Tests
 
 Run `pytest` for unit tests and `ruff check .` for linting. To include CPU sampling
-tests, first cache the released checkpoint with `loqi download --model loqi`, then
-run `pytest -o addopts=""`. The sampling tests check valid coordinates, seed
-reproducibility, and SDF output.
+tests, first cache the default checkpoint with `loqi download` (downloads
+`loqi_flow_v1.1.0`), then run `pytest -o addopts=""`. The sampling tests check valid
+coordinates, seed reproducibility, and SDF output.
 
 ### Data Setup
 

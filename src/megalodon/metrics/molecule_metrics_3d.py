@@ -39,9 +39,9 @@ def is_valid(mol, verbose=False):
     Returns:
         bool: True if the molecule is valid, False otherwise.
     """
-    mol = Chem.Mol(mol)
     if mol is None:
         return False
+    mol = Chem.Mol(mol)
 
     try:
         Chem.SanitizeMol(mol)
@@ -139,7 +139,10 @@ def wasserstein(data, result, support="joint", bins=1000):
 
     y_data, x_data = np.histogram(data, bins=bins, range=(x_min, x_max), density=True)
     y_res, x_res = np.histogram(result, bins=bins, range=(x_min, x_max), density=True)
-    y_res[np.isnan(y_res)] = 0.
+    y_data = np.nan_to_num(y_data, nan=0.0)
+    y_res = np.nan_to_num(y_res, nan=0.0)
+    if y_data.sum() == 0 or y_res.sum() == 0:
+        return 0.0
 
     return wasserstein_distance(
         (x_data[:-1] + x_data[1:]) / 2, (x_res[:-1] + x_res[1:]) / 2, y_data, y_res
@@ -218,7 +221,7 @@ class Molecule3DMetrics:
         bond_angles = compute_distance(molecules, stats.bond_angles, 2, compute_bond_angles,
                                        support=(0, 360), bins=360, preserve_aromatic=self.preserve_aromatic)
         torsions = compute_distance(molecules, stats.dihedrals, 3, compute_torsion_angles,
-                                    support=(0, 360), bins=360, preserve_aromatic=self.preserve_aromatic)
+                                    support=(-180, 180), bins=360, preserve_aromatic=self.preserve_aromatic)
 
         self.bond_lengths_w1(bond_lengths)
         self.angles_w1(bond_angles)

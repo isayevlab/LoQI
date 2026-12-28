@@ -5,31 +5,11 @@ import torch
 from lightning import pytorch as pl
 from rdkit import Chem
 
+from megalodon.data.chemistry import FULL_ATOM_DECODER as full_atom_decoder
+from megalodon.data.chemistry import FULL_ATOM_ENCODER as full_atom_encoder
 from megalodon.metrics.molecule_metrics_3d import Molecule3DMetrics
 from megalodon.metrics.molecule_metrics_aimnet2 import MoleculeAIMNet2Metrics, is_valid
 from megalodon.metrics.preserved_stereo import StereoMetrics
-
-full_atom_encoder = {
-    "H": 0,
-    "B": 1,
-    "C": 2,
-    "N": 3,
-    "O": 4,
-    "F": 5,
-    "Al": 6,
-    "Si": 7,
-    "P": 8,
-    "S": 9,
-    "Cl": 10,
-    "As": 11,
-    "Br": 12,
-    "I": 13,
-    "Hg": 14,
-    "Bi": 15,
-    "Se": 16
-}
-
-full_atom_decoder = dict(map(reversed, full_atom_encoder.items()))
 
 
 def mean_available_metrics(metrics, device):
@@ -119,7 +99,7 @@ class ConformerEvaluationCallback(pl.Callback):
             energy_metrics_args=None,
             compute_stereo_metrics=True,
             statistics=None,
-            scale_coords=None,
+            scale_coords=1.0,
             max_molecules=100,
             timesteps=100,
     ):
@@ -130,9 +110,7 @@ class ConformerEvaluationCallback(pl.Callback):
             "atom_encoder": full_atom_encoder,
             "statistics": statistics,
         }
-        self.scale_coords = scale_coords
-        if scale_coords is not None:
-            self.scale_coords = scale_coords
+        self.scale_coords = 1.0 if scale_coords is None else scale_coords
         self.molecules = []
         self.reference_molecules = []
         self.max_molecules = max_molecules
@@ -141,6 +119,8 @@ class ConformerEvaluationCallback(pl.Callback):
         self.compute_energy_metrics = compute_energy_metrics
         self.energy_metrics_args = energy_metrics_args
         self.compute_stereo_metrics = compute_stereo_metrics
+        self._cached_energy_metrics = None
+        self._cached_energy_metrics_key = None
 
     def gather_default_values(self):
         """
@@ -153,7 +133,8 @@ class ConformerEvaluationCallback(pl.Callback):
         if self.compute_3D_metrics:
             defaults.update(Molecule3DMetrics.default_values())
         if self.compute_energy_metrics:
-            defaults.update(MoleculeAIMNet2Metrics.default_values())
+            opt_metrics = bool(self.energy_metrics_args.get("opt_metrics", False)) if self.energy_metrics_args else False
+            defaults.update(MoleculeAIMNet2Metrics.empty_values(opt_metrics=opt_metrics, has_reference=True))
         return defaults
 
     def evaluate_molecules(self, molecules, reference_molecules, device, return_molecules=False):
@@ -182,12 +163,24 @@ class ConformerEvaluationCallback(pl.Callback):
                 assert len(molecules) == len(reference_molecules)
             valid_indices = [i for i, mol in enumerate(molecules) if is_valid(mol)]
             if valid_indices:
-                energy_metrics = MoleculeAIMNet2Metrics(
-                    model_path=self.energy_metrics_args["model_path"],
-                    batchsize=self.energy_metrics_args["batchsize"],
-                    opt_metrics=self.energy_metrics_args["opt_metrics"],
-                    opt_params=self.energy_metrics_args["opt_params"],
-                    device=device)
+                cache_key = (
+                    self.energy_metrics_args["model_path"],
+                    self.energy_metrics_args["batchsize"],
+                    self.energy_metrics_args["opt_metrics"],
+                    str(device),
+                )
+                if self._cached_energy_metrics is None or self._cached_energy_metrics_key != cache_key:
+                    self._cached_energy_metrics = MoleculeAIMNet2Metrics(
+                        model_path=self.energy_metrics_args["model_path"],
+                        batchsize=self.energy_metrics_args["batchsize"],
+                        opt_metrics=self.energy_metrics_args["opt_metrics"],
+                        opt_params=self.energy_metrics_args["opt_params"],
+                        device=device,
+                    )
+                    self._cached_energy_metrics_key = cache_key
+                else:
+                    self._cached_energy_metrics.opt_params = self.energy_metrics_args["opt_params"] or {}
+                energy_metrics = self._cached_energy_metrics
                 references = ([reference_molecules[i] for i in valid_indices]
                               if reference_molecules is not None else None)
                 energy_res = energy_metrics([molecules[i] for i in valid_indices],

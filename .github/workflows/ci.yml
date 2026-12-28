@@ -55,8 +55,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/loqi
-          key: loqi-ckpt-5ebf59836216a4249f5d856c6f3c750d86f9651acfb8745640f13ffaaeb0c007
+          key: loqi-ckpt-0b2acf46d71a84c963d66711ba29d04f788cfd2aa681989236f797de2eb5f9a2
       - name: Download checkpoint (verified, skipped when cached)
-        run: loqi download --model loqi
+        run: loqi download --model loqi_flow_v1.1.0
       - name: Slow tests
         run: pytest -m slow -s

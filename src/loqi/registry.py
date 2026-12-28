@@ -27,6 +27,8 @@ class ModelEntry:
     config: str
 
 
+DEFAULT_MODEL = "loqi_flow_v1.1.0"
+
 MODELS: dict[str, ModelEntry] = {
     "loqi_flow_v1.1.0": ModelEntry(
         url="https://drive.usercontent.google.com/download?id=1UOxDPX6u0n6Ij6mvqaT6PVmEREeBjJcS&export=download&confirm=t",
@@ -97,7 +99,7 @@ def download_file(url: str, dest: str | Path, *, sha256: str | None = None, prog
 
 
 def checkpoint_path(
-    name_or_path: str | Path = "loqi", cache_dir: str | Path | None = None, *, progress: bool = True
+    name_or_path: str | Path = DEFAULT_MODEL, cache_dir: str | Path | None = None, *, progress: bool = True
 ) -> Path:
     """Resolve a local checkpoint path or cache a registered model.
 

@@ -66,8 +66,9 @@ class ContinuousDiffusionInterpolant(Interpolant):
             posterior_mean_c0_coef = betas * torch.sqrt(alphas_cumprod_prev) / (1.0 - alphas_cumprod)
             posterior_mean_ct_coef = (1.0 - alphas_cumprod_prev) * np.sqrt(alphas) / (1.0 - alphas_cumprod)
             # log calculation clipped because the posterior variance is 0 at the beginning of the diffusion chain
+            pad_val = posterior_variance[1] if posterior_variance.numel() > 1 else posterior_variance[0].clamp(min=1e-20)
             posterior_logvar = torch.log(
-                torch.nn.functional.pad(posterior_variance[:-1], (1, 0), value=posterior_variance[0])
+                torch.nn.functional.pad(posterior_variance[1:], (1, 0), value=float(pad_val))
             )
 
             self.register_buffer('alphas', alphas)

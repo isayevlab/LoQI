@@ -195,16 +195,17 @@ def generate_conformers_batch(
     try:
         # Validate and revalidate input SMILES first.
         mol, validation_warning = _validate_smiles_with_disconnected_fallback(smiles)
+        if mol is None:
+            return None, None, None, validation_warning or "SMILES validation failed."
         if validation_warning is not None:
             print(f"WARNING: {validation_warning}")
-        if mol is None:
-            return None, None, None, "SMILES validation failed."
 
-        # Create data list for batch processing
+        # Create data list for batch processing (copy mol per replica to avoid in-place mutation)
         data_list = []
         reference_mols = []
         for _ in range(n_confs):
-            data = mol_to_torch_geometric_simple(mol, smiles, c_chirality=c_chirality)
+            mol_copy = Chem.Mol(mol)
+            data = mol_to_torch_geometric_simple(mol_copy, smiles, c_chirality=c_chirality)
             data_list.append(data)
             reference_mols.append(Chem.Mol(mol))  # Copy of original molecule for reference
 
@@ -315,11 +316,13 @@ def create_sdf_content(molecules, energies_kcal=None, min_energy=None):
     Returns:
         str: SDF content string
     """
-    sdf_content = ""
-    
+    import io
+
+    buf = io.StringIO()
+    writer = Chem.SDWriter(buf)
     for i, mol in enumerate(molecules):
         mol_copy = Chem.Mol(mol)
-        
+
         # Add energy properties if available
         if energies_kcal is not None:
             mol_copy.SetProp("Energy_kcal_mol", f"{energies_kcal[i]:.4f}")
@@ -328,11 +331,10 @@ def create_sdf_content(molecules, energies_kcal=None, min_energy=None):
             mol_copy.SetProp("Conformer_ID", str(i + 1))
             if min_energy is not None:
                 mol_copy.SetProp("Is_Lowest_Energy", str(energies_kcal[i] == min_energy))
-        
-        sdf_content += Chem.MolToMolBlock(mol_copy)
-        sdf_content += "$$$$\n"
-    
-    return sdf_content
+
+        writer.write(mol_copy)
+    writer.close()
+    return buf.getvalue()
 
 
 def safe_filename_from_smiles(smiles, suffix=""):

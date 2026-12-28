@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from rdkit import Chem
 
-from loqi import generate_conformers, load_model
+from loqi import DEFAULT_MODEL, generate_conformers, load_model
 from loqi.cli import main
 from loqi.registry import MODELS, default_cache_dir, sha256sum
 
@@ -18,12 +18,12 @@ N_CONFS = 3
 
 @pytest.fixture(scope="module")
 def loaded():
-    path = default_cache_dir() / "loqi.ckpt"
-    if not path.is_file() or sha256sum(path) != MODELS["loqi"].sha256:
+    path = default_cache_dir() / f"{DEFAULT_MODEL}.ckpt"
+    if not path.is_file() or sha256sum(path) != MODELS[DEFAULT_MODEL].sha256:
         pytest.skip(f"no verified checkpoint at {path}; run `loqi download` first")
     t0 = time.perf_counter()
-    model = load_model("loqi", device="cpu")
-    print(f"\nload_model: {time.perf_counter() - t0:.1f} s")
+    model = load_model(DEFAULT_MODEL, device="cpu")
+    print(f"\nload_model({DEFAULT_MODEL}): {time.perf_counter() - t0:.1f} s")
     return model
 
 

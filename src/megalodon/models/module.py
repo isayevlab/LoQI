@@ -146,8 +146,14 @@ class Graph3DInterpolantModel(pl.LightningModule):
 
     def configure_optimizers(self):
         if self.optimizer_params.type == "adamw":
+            params = list(self.dynamics.parameters())
+            if (
+                self.self_conditioning_module is not None
+                and getattr(self.optimizer_params, "train_self_conditioning", True)
+            ):
+                params.extend(self.self_conditioning_module.parameters())
             optimizer = torch.optim.AdamW(
-                self.dynamics.parameters(),
+                params,
                 lr=self.optimizer_params.lr,
                 amsgrad=self.optimizer_params.amsgrad,
                 weight_decay=self.optimizer_params.weight_decay,
@@ -384,7 +390,7 @@ class Graph3DInterpolantModel(pl.LightningModule):
                     true_data = batch[f'{key}']
                     if len(true_data.shape) > 1:
                         if true_data.size(1) == 1:
-                            true_data = true_data.unsqueeze(1)
+                            true_data = true_data.squeeze(1)
                         else:
                             true_data = true_data.argmax(dim=-1)
                     sub_loss, sub_pred = loss_fn(
@@ -409,7 +415,7 @@ class Graph3DInterpolantModel(pl.LightningModule):
                 self.log(f"{stage}/distance_loss_pz", distance_loss_pz, batch_size=batch_size)
                 loss = loss + loss_fn.distance_scale * distance_loss
         if self.loss_fn is not None:
-            add_loss = self.loss_fn(batch, out, time, ws_t, stage="train")
+            add_loss = self.loss_fn(batch, out, time, ws_t, stage=stage)
             loss += add_loss
             self.log(f"{stage}/additional_loss_term", add_loss, batch_size=batch_size,
                      prog_bar=True)
