@@ -498,11 +498,11 @@ class DiTeBlock(nn.Module):
         # Normalize x
         x_norm = modulate(self.norm1(x, batch), shift_msa, scale_msa)
 
-        edge_attr_norm = modulate(self.norm1_edge(edge_attr, edge_batch), edge_shift_msa,
+        edge_attr_norm = modulate(self.norm1_edge(edge_attr, edge_batch, batch_size=t_emb_e.size(0)), edge_shift_msa,
                                   edge_scale_msa)
         messages = self.feature_embedder(
             torch.cat([x_norm[src], x_norm[tgt], edge_attr_norm, dist], dim=-1))
-        x_norm = scatter_mean(messages, src, dim=0)
+        x_norm = scatter_mean(messages, src, dim=0, dim_size=x.size(0))
 
         # QKV projection
         qkv = self.qkv_proj(x_norm)
@@ -558,8 +558,8 @@ class DiTeBlock(nn.Module):
         # import ipdb; ipdb.set_trace()
         edge_attr = edge + edge_gate_mlp * self.ffn_edge(
             self.ffn_norm_edge(
-                modulate(self.norm2_edge(e_in, edge_batch), edge_shift_mlp, edge_scale_mlp),
-                edge_batch)
+                modulate(self.norm2_edge(e_in, edge_batch, batch_size=t_emb_e.size(0)), edge_shift_mlp, edge_scale_mlp),
+                edge_batch, batch_size=t_emb_e.size(0))
         )
         return x, edge_attr
 

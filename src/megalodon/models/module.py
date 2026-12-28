@@ -45,9 +45,10 @@ class Graph3DInterpolantModel(pl.LightningModule):
             ema=True,
             loss_fn=None,
             batch_preprocessor=None,
+            inference_dtype=None,
     ):
         super(Graph3DInterpolantModel, self).__init__()
-        self.save_hyperparameters()
+        self.save_hyperparameters(ignore=["inference_dtype"])
         self.optimizer_params = optimizer_params
         self.lr_scheduler_params = lr_scheduler_params
         self.dynamics_params = dynamics_params
@@ -73,6 +74,11 @@ class Graph3DInterpolantModel(pl.LightningModule):
             self.loss_fn = loss_fn
 
         self.batch_preprocessor = batch_preprocessor
+        if inference_dtype is not None:
+            # Lightning copies checkpoint values into these tensors after
+            # construction. Cast before loading to avoid rounding the weights
+            # to a caller's lower-precision default dtype.
+            self.to(dtype=inference_dtype)
 
     def configure_self_cond(self, self_cond_params):
         self_cond_params = OmegaConf.to_container(self_cond_params, resolve=True)
@@ -505,11 +511,11 @@ class Graph3DInterpolantModel(pl.LightningModule):
         if time_type == "continuous":
             if time_discretization == "linear":
                 timeline = torch.linspace(
-                    self.interpolant_params.min_t, 1, timesteps + 1
+                    self.interpolant_params.min_t, 1, timesteps + 1, dtype=torch.float32
                 ).tolist()  # [0, 1.0] timestpes + 1
             elif time_discretization == "log":
                 timeline = (
-                    (1 - torch.logspace(-2, 0, timesteps + 1)).flip(dims=[0]).tolist()
+                    (1 - torch.logspace(-2, 0, timesteps + 1, dtype=torch.float32)).flip(dims=[0]).tolist()
                 )  # [0, 0.99] #timestpes + 1
             # timeline = torch.logspace(-2, 0, timesteps + 1) #[0.01, 1.0]
             DT = [t1 - t0 for t0, t1 in zip(timeline[:-1], timeline[1:])]  # timesteps
@@ -577,7 +583,8 @@ class Graph3DInterpolantModel(pl.LightningModule):
         for idx in tqdm(list(range(len(DT))), total=len(DT)):
             t = timeline[idx]
             dt = DT[idx]
-            time = torch.tensor([t] * num_samples).to(self.device)
+            time = torch.full((num_samples,), t, device=self.device,
+                              dtype=torch.float32 if time_type == "continuous" else torch.long)
             data = self.one_hot(data)
             # Apply Self Conditioning
             pre_conditioning_variables = {}

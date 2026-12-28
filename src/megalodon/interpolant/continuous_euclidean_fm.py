@@ -207,7 +207,7 @@ class ContinuousFlowMatchingInterpolant(Interpolant):
 
     def prior_func(self, batch, shape, device, x1=None):
         if self.prior_type == "gaussian" or self.prior_type == "normal":
-            x0 = torch.randn(shape).to(device)
+            x0 = torch.randn(shape, dtype=torch.float32).to(device)
             if self.com_free:
                 if batch is not None:
                     x0 = x0 - scatter_mean(x0, batch, dim=0)[batch]
@@ -223,7 +223,7 @@ class ContinuousFlowMatchingInterpolant(Interpolant):
             "scale_ot"
         ]:  #! this is here to allow for inference to access the sacle part but not the OT
             _, counts = torch.unique(batch, return_counts=True)
-            scale = 0.2 * torch.log(counts + 1).unsqueeze(1)
+            scale = 0.2 * torch.log(counts.to(sample.dtype) + 1).unsqueeze(1)
             sample = sample * scale[batch]
         return sample
 
