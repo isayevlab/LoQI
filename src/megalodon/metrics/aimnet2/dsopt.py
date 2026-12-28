@@ -4,9 +4,8 @@ from tqdm.auto import tqdm
 from time import perf_counter
 
 
-@torch.jit.script
-class FIRE():
-    def __init__(self, M:int, N:int, device:'str'):
+class FIRE:
+    def __init__(self, M: int, N: int, device: str):
         ## default parameters
         self.dt_max = 0.1
         self.Nmin = 5
