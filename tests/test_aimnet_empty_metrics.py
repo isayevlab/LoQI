@@ -57,7 +57,8 @@ def test_empty_or_all_invalid_never_invokes_aimnet(monkeypatch, opt, reference, 
     refs = list(molecules) if reference else None
     result = metric(molecules, reference_molecules=refs, return_molecules=True)
     assert set(result[0]) == set(metric.empty_values(opt, reference))
-    assert all(math.isnan(value) for value in result[0].values())
+    for key, value in result[0].items():
+        assert value == 0 if key.endswith("_count") else math.isnan(value)
     assert result[1] == []
     if opt:
         assert result[2] == [] and result[3].numel() == 0
