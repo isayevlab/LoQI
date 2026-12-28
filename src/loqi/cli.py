@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import gc
+import gzip
 import importlib.util
 import json
+import math
 import platform
 import sys
 import time
@@ -324,7 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--strict",
         action="store_true",
         default=False,
-        help="Return exit code 1 if any input SMILES is invalid or any sampled conformer fails.",
+        help="Return 1 for invalid inputs, failed samples, skipped relaxations or failed requested checks.",
     )
     ux_grp.add_argument("-q", "--quiet", action="store_true", default=False, help="Suppress progress and info output.")
     ux_grp.add_argument(
@@ -333,8 +335,8 @@ def build_parser() -> argparse.ArgumentParser:
     ux_grp.add_argument("--no-progress", action="store_true", default=False, help="Disable progress bars.")
 
     # ── relax ────────────────────────────────────────────────────────────────
-    relax = sub.add_parser("relax", help="Relax conformers in an existing SDF with AIMNet2 wB97M/CPCM.")
-    relax.add_argument("--input", "-i", type=Path, required=True, help="Input .sdf or .sdf.gz file.")
+    relax = sub.add_parser("relax", help="Relax 3D SDF conformers with explicit hydrogens using AIMNet2.")
+    relax.add_argument("--input", "-i", type=Path, required=True, help="3D .sdf or .sdf.gz with explicit hydrogens.")
     relax.add_argument(
         "--output", "-o", type=Path, required=True, help="Output file (.sdf, .sdf.gz, .xyz, .pdb, or '-')."
     )
@@ -461,57 +463,51 @@ def _load_smiles_file(path: Path) -> list[str]:
     return smiles
 
 
-def _group_sdf_records(path: Path) -> tuple[list[Any], list[str], list[list[float | None]]]:
-    """Load an SDF/.sdf.gz file and group consecutive conformers sharing the same molecule name/graph."""
-    import gzip
-
+def _group_sdf_records(path: Path) -> tuple[list[Any], list[str]]:
+    """Group compatible SDF records and retain their properties on the corresponding conformers."""
     from rdkit import Chem
 
     if not path.is_file():
         raise FileNotFoundError(f"Input file not found: {path}")
 
-    if path.name.lower().endswith(".sdf.gz"):
-        with gzip.open(path, "rb") as fh:
-            raw_mols = list(Chem.ForwardSDMolSupplier(fh, removeHs=False, sanitize=False))
-    else:
-        raw_mols = list(Chem.SDMolSupplier(str(path), removeHs=False, sanitize=False))
+    grouped: dict[tuple[str, str, str], Chem.Mol] = {}
+    opener = gzip.open if path.name.lower().endswith(".sdf.gz") else open
+    with opener(path, "rb") as fh:
+        for idx, mol in enumerate(Chem.ForwardSDMolSupplier(fh, removeHs=False), start=1):
+            if mol is None or not mol.GetNumConformers():
+                raise ValueError(f"Could not read SDF record {idx} in {path}.")
+            if not mol.GetConformer().Is3D():
+                raise ValueError(f"Expected 3D coordinates in SDF record {idx} in {path}.")
+            name = mol.GetProp("_Name").strip() if mol.HasProp("_Name") else ""
+            reference = mol.GetProp("loqi_smiles") if mol.HasProp("loqi_smiles") else ""
+            key = (name, reference, Chem.MolToSmiles(mol, isomericSmiles=True))
+            conf = Chem.Conformer(mol.GetConformer())
+            if key not in grouped:
+                base = Chem.Mol(mol)
+                base.RemoveAllConformers()
+                for prop in base.GetPropNames():
+                    base.ClearProp(prop)
+                grouped[key] = base
+            else:
+                base = grouped[key]
+                order = mol.GetSubstructMatch(base, useChirality=True)
+                if len(order) != base.GetNumAtoms():
+                    raise ValueError(f"Cannot align atom order for SDF record {idx} in {path}.")
+                conf.SetPositions(conf.GetPositions()[list(order)])
+            for prop in mol.GetPropNames():
+                conf.SetProp(prop, mol.GetProp(prop))
+            base.AddConformer(conf, assignId=True)
+    return list(grouped.values()), [name for name, _, _ in grouped]
 
-    grouped_mols: list[Chem.Mol] = []
-    grouped_names: list[str] = []
-    grouped_energies: list[list[float | None]] = []
 
-    key_to_idx: dict[tuple[str, int], int] = {}
-    for idx, mol in enumerate(raw_mols):
-        if mol is None:
-            continue
-        if mol.GetNumConformers() == 0:
-            continue
-        name = mol.GetProp("_Name").strip() if mol.HasProp("_Name") else f"mol_{idx}"
-        key = (name, mol.GetNumAtoms())
-        e_val: float | None = None
-        if mol.HasProp("Energy_kcal_mol"):
-            try:
-                e_val = float(mol.GetProp("Energy_kcal_mol"))
-            except ValueError:
-                e_val = None
-        if key not in key_to_idx:
-            base = Chem.Mol(mol)
-            base.RemoveAllConformers()
-            conf = Chem.Conformer(mol.GetConformer(0))
-            conf.SetId(0)
-            base.AddConformer(conf, assignId=False)
-            key_to_idx[key] = len(grouped_mols)
-            grouped_mols.append(base)
-            grouped_names.append(name)
-            grouped_energies.append([e_val])
-        else:
-            g_idx = key_to_idx[key]
-            target = grouped_mols[g_idx]
-            conf = Chem.Conformer(mol.GetConformer(0))
-            conf.SetId(target.GetNumConformers())
-            target.AddConformer(conf, assignId=False)
-            grouped_energies[g_idx].append(e_val)
-    return grouped_mols, grouped_names, grouped_energies
+def _conformer_energies(mol: Any, prop: str) -> list[float]:
+    values = []
+    for conf in mol.GetConformers():
+        try:
+            values.append(float(conf.GetProp(prop)))
+        except (KeyError, ValueError):
+            values.append(math.nan)
+    return values
 
 
 def _preflight_sample(args: argparse.Namespace) -> int | None:
@@ -544,7 +540,7 @@ def _preflight_sample(args: argparse.Namespace) -> int | None:
         _print_err(f"error: --top-k must be at least 1 (got {args.top_k})")
         return 2
     if args.energy_window is not None:
-        if args.energy_window < 0:
+        if not math.isfinite(args.energy_window) or args.energy_window < 0:
             _print_err(f"error: --energy-window must be non-negative (got {args.energy_window})")
             return 2
         if not args.relax:
@@ -607,8 +603,7 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
         write_conformers,
     )
     from loqi.api import generate_conformers, load_model
-    from loqi.featurize import legacy_stereo_perception, prepare_molecule
-    from megalodon.inference.validation import validate_rdkit_mol
+    from loqi.featurize import legacy_stereo_perception, prepare_molecule, prepare_rdkit_molecule
 
     inline_smiles = list(args.positional_smiles) + list(args.smiles)
     records = load_input_records(
@@ -643,33 +638,27 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
 
     with legacy_stereo_perception():
         for rec in records:
-            if rec.mol is not None:
-                _, err = validate_rdkit_mol(rec.mol, add_hs=args.add_hs)
-                if err is not None:
-                    _print_err(f"skipping {rec.name}: {err}")
-                    n_skipped_inputs += 1
-                    continue
-                mol_copy = Chem.Mol(rec.mol)
-                Chem.SanitizeMol(mol_copy)
-                if args.add_hs:
-                    mol_copy = Chem.AddHs(mol_copy, addCoords=mol_copy.GetNumConformers() > 0)
-                mol_copy.SetProp("_Name", rec.name)
-                valid_mols.append(mol_copy)
-                valid_smiles.append(rec.smiles or rec.name)
-                valid_names.append(rec.name)
-                valid_nconfs.append(rec.n_confs if rec.n_confs is not None else args.n_confs)
-            else:
-                try:
+            try:
+                if rec.mol is not None:
+                    mol_ok = prepare_rdkit_molecule(rec.mol, add_hs=args.add_hs)
+                else:
                     mol_ok, _ = prepare_molecule(rec.smiles, add_hs=args.add_hs)
-                except ValueError as exc:
-                    _print_err(f"skipping: {exc}")
-                    n_skipped_inputs += 1
-                    continue
-                mol_ok.SetProp("_Name", rec.name)
-                valid_mols.append(mol_ok)
-                valid_smiles.append(rec.smiles)
-                valid_names.append(rec.name)
-                valid_nconfs.append(rec.n_confs if rec.n_confs is not None else args.n_confs)
+            except ValueError as exc:
+                _print_err(f"skipping {rec.name}: {exc}")
+                n_skipped_inputs += 1
+                continue
+            count = rec.n_confs if rec.n_confs is not None else args.n_confs
+            if count < 1:
+                _print_err(f"error: conformer count for {rec.name!r} must be at least 1")
+                return 2
+            if args.relax and any(atom.GetTotalNumHs() for atom in mol_ok.GetAtoms()):
+                _print_err(f"error: --relax requires explicit hydrogens for {rec.name!r}. Remove --no-add-hs.")
+                return 2
+            mol_ok.SetProp("_Name", rec.name)
+            valid_mols.append(mol_ok)
+            valid_smiles.append(rec.smiles or rec.name)
+            valid_names.append(rec.name)
+            valid_nconfs.append(count)
 
     if not valid_mols:
         _print_err("error: no valid SMILES")
@@ -819,6 +808,9 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
         else None
     )
 
+    failed_qc = any(not all(flags) for flags in (topo_per_mol or [])) or any(
+        not all(flags) for flags in (stereo_per_mol or [])
+    )
     if args.filter_topology or args.filter_stereo:
         filt_mols: list[Chem.Mol] = []
         filt_energies: list[list[float]] | None = [] if energies_per_mol is not None else None
@@ -854,12 +846,17 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
     if args.output_dir is not None:
         ext = ".sdf" if args.format == "auto" else f".{args.format}"
         n_written = 0
-        seen_stems: dict[str, int] = {}
+        used_stems: set[str] = set()
+        next_suffix: dict[str, int] = {}
         for idx, mol in enumerate(mols):
             stem = safe_filename(valid_names[idx])
-            count = seen_stems.get(stem, 0)
-            seen_stems[stem] = count + 1
+            count = next_suffix.get(stem, 0)
             file_stem = f"{stem}_{count}" if count else stem
+            while file_stem in used_stems:
+                count += 1
+                file_stem = f"{stem}_{count}"
+            used_stems.add(file_stem)
+            next_suffix[stem] = count + 1
             out_file = args.output_dir / f"{file_stem}{ext}"
             n_written += write_conformers(
                 [mol],
@@ -950,7 +947,7 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
             f"[{total_time:.2f}s, {rate:.1f} conf/s]"
         )
 
-    if args.strict and (n_skipped_inputs > 0 or n_failed > 0 or relax_skipped > 0):
+    if args.strict and (n_skipped_inputs > 0 or n_failed > 0 or relax_skipped > 0 or failed_qc):
         return 1
     return 0
 
@@ -959,6 +956,9 @@ def _cmd_relax(args: argparse.Namespace) -> int:
     if args.fmax <= 0 or args.steps < 1 or args.batch_size < 1:
         _print_err("error: --fmax must be > 0, --steps >= 1, and --batch-size >= 1")
         return 2
+    if args.energy_window is not None and (not math.isfinite(args.energy_window) or args.energy_window < 0):
+        _print_err("error: --energy-window must be finite and non-negative")
+        return 2
     if args.irmsd and importlib.util.find_spec("irmsd") is None:
         _print_err("error: --irmsd requires `irmsd`; install with `pip install 'loqi[postprocess]'`")
         return 1
@@ -966,7 +966,7 @@ def _cmd_relax(args: argparse.Namespace) -> int:
     from loqi.analysis import write_conformers
     from loqi.postprocess import relax_conformers, select_unique_irmsd, sort_conformers_by_energy
 
-    mols, names, _ = _group_sdf_records(args.input)
+    mols, names = _group_sdf_records(args.input)
     if not mols:
         _print_err(f"error: no 3D conformers found in {args.input}")
         return 1
@@ -1022,31 +1022,31 @@ def _cmd_dedup(args: argparse.Namespace) -> int:
     from loqi.analysis import write_conformers
     from loqi.postprocess import select_unique_irmsd
 
-    mols, names, raw_energies = _group_sdf_records(args.input)
+    mols, names = _group_sdf_records(args.input)
     if not mols:
         _print_err(f"error: no 3D conformers found in {args.input}")
         return 1
 
     deduped = []
     deduped_energies: list[list[float]] = []
-    has_any_energy = False
     n_in = sum(m.GetNumConformers() for m in mols)
 
-    for mol, e_opt in zip(mols, raw_energies, strict=True):
-        e_vals: list[float] | None = None
-        if any(e is not None for e in e_opt):
-            has_any_energy = True
-            e_vals = [float(e) if e is not None else float("nan") for e in e_opt]
-        pruned, keep = select_unique_irmsd(mol, rthr=args.rthr, energies=e_vals)
+    for mol in mols:
+        ranking = _conformer_energies(mol, args.energy_prop)
+        if args.energy_prop != "Energy_kcal_mol" and not any(map(math.isfinite, ranking)):
+            raise ValueError(f"No finite energies for --energy-prop {args.energy_prop!r} in {mol.GetProp('_Name')!r}.")
+        pruned, _ = select_unique_irmsd(mol, rthr=args.rthr, energies=ranking)
         deduped.append(pruned)
-        deduped_energies.append([e_vals[k] for k in keep] if e_vals is not None else [float("nan")] * len(keep))
+        # A custom ranking property may have different units. Keep its original
+        # tag and only use the documented kcal/mol property for relative energies.
+        deduped_energies.append(_conformer_energies(pruned, "Energy_kcal_mol"))
 
     n_written = write_conformers(
         deduped,
         args.output,
         fmt=args.format,
         names=names,
-        energies=deduped_energies if has_any_energy else None,
+        energies=deduped_energies,
     )
     if not args.quiet:
         _print_err(f"pruned {n_in} -> {n_written} unique conformers (rthr={args.rthr} A) to {args.output}")
@@ -1059,7 +1059,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     from loqi.analysis import check_mol_stereochemistry, check_mol_topology
     from loqi.featurize import legacy_stereo_perception
 
-    mols, names, _ = _group_sdf_records(args.input)
+    mols, names = _group_sdf_records(args.input)
     if not mols:
         _print_err(f"error: no 3D conformers found in {args.input}")
         return 1
@@ -1067,7 +1067,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     ref_override = None
     if args.ref_smiles is not None:
         with legacy_stereo_perception():
-            ref_override = Chem.AddHs(Chem.MolFromSmiles(args.ref_smiles))
+            ref_override = Chem.MolFromSmiles(args.ref_smiles)
             if ref_override is None:
                 _print_err(f"error: invalid --ref-smiles {args.ref_smiles!r}")
                 return 2
@@ -1077,11 +1077,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
         topo = check_mol_topology(mol)
         ref = ref_override
         if ref is None:
-            cand = mol.GetProp("loqi_smiles") if mol.HasProp("loqi_smiles") else name
+            first = mol.GetConformer()
+            cand = first.GetProp("loqi_smiles") if first.HasProp("loqi_smiles") else name
             with legacy_stereo_perception():
-                parsed = Chem.MolFromSmiles(cand)
-                if parsed is not None:
-                    ref = Chem.AddHs(parsed)
+                ref = Chem.MolFromSmiles(cand) if cand else None
         has_stereo, stereo, _ = check_mol_stereochemistry(
             mol,
             ref,
@@ -1284,13 +1283,8 @@ def _download_checkpoint(args: argparse.Namespace) -> int:
             return 2
 
     show_progress = not args.quiet and not args.no_progress
-    cache_dir = Path(args.cache_dir).expanduser() if args.cache_dir is not None else default_cache_dir()
     for name in targets:
-        if args.force:
-            dest = cache_dir / f"{name}.ckpt"
-            if dest.is_file():
-                dest.unlink()
-        print(checkpoint_path(name, cache_dir=args.cache_dir, progress=show_progress))
+        print(checkpoint_path(name, cache_dir=args.cache_dir, progress=show_progress, force=args.force))
     return 0
 
 

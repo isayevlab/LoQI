@@ -99,18 +99,22 @@ def download_file(url: str, dest: str | Path, *, sha256: str | None = None, prog
 
 
 def checkpoint_path(
-    name_or_path: str | Path = DEFAULT_MODEL, cache_dir: str | Path | None = None, *, progress: bool = True
+    name_or_path: str | Path = DEFAULT_MODEL,
+    cache_dir: str | Path | None = None,
+    *,
+    progress: bool = True,
+    force: bool = False,
 ) -> Path:
     """Resolve a local checkpoint path or cache a registered model.
 
-    Reuse cached files only when their SHA-256 digest matches the registry.
+    Reuse verified files unless force=True. A failed refresh leaves the old file intact.
     """
     name = str(name_or_path)
     if name in MODELS:
         entry = MODELS[name]
         directory = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir()
         dest = directory / f"{name}.ckpt"
-        if dest.is_file():
+        if not force and dest.is_file():
             if sha256sum(dest) == entry.sha256:
                 return dest
             warnings.warn(f"{dest} does not match the expected SHA-256 digest; downloading it again.", stacklevel=2)

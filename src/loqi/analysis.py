@@ -295,31 +295,27 @@ def check_mol_topology(mol: Chem.Mol) -> list[bool]:
         return [False] * len(confs)
 
 
-def _align_ref_atom_order(mol: Chem.Mol, ref_mol: Chem.Mol) -> Chem.Mol:
-    """Align ``ref_mol`` atom numbering to ``mol`` when they have the same graph in different order."""
-    if mol.GetNumAtoms() != ref_mol.GetNumAtoms():
-        return ref_mol
-    try:
-        mol_copy = Chem.Mol(mol)
-        ref_copy = Chem.Mol(ref_mol)
-        Chem.SanitizeMol(mol_copy)
-        Chem.SanitizeMol(ref_copy)
-        # Fast check: already identical atomic numbers & adjacency?
-        if (
-            [a.GetAtomicNum() for a in mol_copy.GetAtoms()] == [a.GetAtomicNum() for a in ref_copy.GetAtoms()]
-            and np.array_equal(Chem.GetAdjacencyMatrix(mol_copy), Chem.GetAdjacencyMatrix(ref_copy))
-        ):
-            return ref_mol
-        match = mol_copy.GetSubstructMatch(ref_copy, useChirality=False)
-        if len(match) == ref_copy.GetNumAtoms():
-            # match[ref_idx] = mol_idx -> inv[mol_idx] = ref_idx for Chem.RenumberAtoms
-            inv = [0] * len(match)
-            for ref_idx, mol_idx in enumerate(match):
-                inv[mol_idx] = ref_idx
-            return Chem.RenumberAtoms(ref_copy, inv)
-    except Exception:
-        pass
-    return ref_mol
+def _stereo_molecule(mol: Chem.Mol) -> Chem.Mol:
+    """Make implicit-H and explicit-H inputs comparable without changing the input."""
+    copy = Chem.Mol(mol)
+    Chem.SanitizeMol(copy)
+    return Chem.AddHs(copy, addCoords=bool(copy.GetNumConformers()))
+
+
+def _align_ref_atom_order(mol: Chem.Mol, ref: Chem.Mol) -> Chem.Mol:
+    """Require the same molecular graph, allowing the stereo being measured to differ."""
+    target, query = Chem.Mol(mol), Chem.Mol(ref)
+    for graph in (target, query):
+        Chem.RemoveStereochemistry(graph)
+    if Chem.MolToSmiles(target) != Chem.MolToSmiles(query):
+        raise ValueError("Reference and conformer have different molecular graphs.")
+    # Equivalent atom orderings of symmetric graphs can exchange stereocenters.
+    # Use supplied stereo to disambiguate them, but still evaluate true inversions.
+    match = mol.GetSubstructMatch(ref, useChirality=True)
+    order = np.argsort(match).tolist() if match else query.GetSubstructMatch(target)
+    if len(order) != mol.GetNumAtoms():
+        raise ValueError("Could not align reference atoms to the conformer graph.")
+    return Chem.RenumberAtoms(ref, list(order))
 
 
 def check_mol_stereochemistry(
@@ -332,19 +328,18 @@ def check_mol_stereochemistry(
 
     Returns ``(has_stereo, per_conformer_preserved, raw_details)``.
     """
-    confs = list(mol.GetConformers())
-    if not confs:
+    if not mol.GetNumConformers():
         return False, [], []
-    ref = _align_ref_atom_order(mol, ref_mol) if ref_mol is not None else mol
-    assign_ref_3d = ref.GetNumConformers() > 0 and ref_mol is not None
+    mol = _stereo_molecule(mol)
+    confs = list(mol.GetConformers())
+    ref = _align_ref_atom_order(mol, _stereo_molecule(ref_mol)) if ref_mol is not None else mol
+    assign_ref_3d = bool(ref_mol is not None and ref.GetNumConformers() and ref.GetConformer().Is3D())
 
     has_stereo = False
     preserved: list[bool] = []
     details: list[dict[str, object] | None] = []
     for conf in confs:
-        single = Chem.Mol(mol)
-        single.RemoveAllConformers()
-        single.AddConformer(Chem.Conformer(conf), assignId=True)
+        single = Chem.Mol(mol, confId=conf.GetId())
         res = check_stereochemistry_match(
             single,
             ref,
@@ -370,7 +365,7 @@ def compute_energy_stats(
     topology_ok: Sequence[bool] | None = None,
     stereo_ok: Sequence[bool] | None = None,
 ) -> EnergyStats:
-    """Compute relative conformer energies and lowest-energy conformer index safely."""
+    """Use the absolute minimum for relative energies and prefer a QC-passing viewer selection."""
     if not energies:
         return EnergyStats(None, [], None, None, None)
 
@@ -420,7 +415,10 @@ def _set_conformer_props(
     stereo_ok: bool | None,
 ) -> Chem.Mol:
     """Return a clean copy with conformer properties set (no cross-conformer leakage)."""
-    rec = Chem.Mol(mol)
+    rec = Chem.Mol(mol, confId=conf_id)
+    source = mol.GetConformer(conf_id)
+    for key in source.GetPropNames():
+        rec.SetProp(key, source.GetProp(key))
     if name is not None:
         rec.SetProp("_Name", name)
     if smiles is not None:
@@ -474,7 +472,7 @@ def mol_to_sdf_string(
         conf = confs[idx]
         e = float(energies[idx]) if energies is not None and idx < len(energies) else None
         re_val = stats.relative_energies[idx] if idx < len(stats.relative_energies) else None
-        is_low = (idx == stats.best_idx) if stats.best_idx is not None else None
+        is_low = (e == stats.min_energy) if stats.min_energy is not None else None
         t_ok = bool(topology_ok[idx]) if topology_ok is not None and idx < len(topology_ok) else None
         s_ok = bool(stereo_ok[idx]) if stereo_ok is not None and idx < len(stereo_ok) else None
         rec = _set_conformer_props(
@@ -583,14 +581,20 @@ def write_conformers(
             chunks.append(mol_to_xyz_string(mol, name=name, energies=mol_e))
         elif resolved_fmt == "pdb":
             for conf in mol.GetConformers():
-                chunks.append(Chem.MolToPDBBlock(mol, confId=conf.GetId()))
+                block = Chem.MolToPDBBlock(mol, confId=conf.GetId()).removesuffix("END\n")
+                chunks.append(f"MODEL     {len(chunks) + 1:4d}\n{block}ENDMDL\n")
         else:
             raise ValueError(f"Unsupported output format {resolved_fmt!r}; expected sdf, sdf.gz, xyz, or pdb.")
         n_written += n_confs
 
+    if resolved_fmt == "pdb" and chunks:
+        chunks.append("END\n")
     payload = "".join(chunks)
     if str(output) == "-":
-        sys.stdout.write(payload)
+        if resolved_fmt == "sdf.gz":
+            sys.stdout.buffer.write(gzip.compress(payload.encode("utf-8")))
+        else:
+            sys.stdout.write(payload)
         sys.stdout.flush()
     else:
         out_path = Path(output)

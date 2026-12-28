@@ -87,3 +87,14 @@ def test_corrupted_cached_file_is_replaced(fake_model):
     with pytest.warns(UserWarning, match="SHA-256"):
         path = checkpoint_path("fake", cache_dir=cache, progress=False)
     assert path.read_bytes() == PAYLOAD
+
+
+def test_failed_forced_download_preserves_verified_checkpoint(fake_model, monkeypatch):
+    from loqi.cli import main
+
+    entry, cache = fake_model
+    original = checkpoint_path("fake", cache_dir=cache, progress=False)
+    monkeypatch.setitem(MODELS, "fake", ModelEntry(entry.url, "0" * 64, entry.config))
+    assert main(["download", "--model", "fake", "--force", "--cache-dir", str(cache), "-q"]) == 1
+    assert original.read_bytes() == PAYLOAD
+    assert list(cache.glob("*.part")) == []

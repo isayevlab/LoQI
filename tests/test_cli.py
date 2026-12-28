@@ -167,7 +167,7 @@ def test_download_unknown_model_exits_2(capsys):
 def test_download_all_happy_path(monkeypatch, tmp_path, capsys):
     calls = []
 
-    def fake_ckpt(name, cache_dir=None, progress=True):
+    def fake_ckpt(name, cache_dir=None, progress=True, force=False):
         calls.append((name, cache_dir, progress))
         return tmp_path / f"{name}.ckpt"
 
