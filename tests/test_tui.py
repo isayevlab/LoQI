@@ -235,3 +235,91 @@ def test_app_utils_bugfixes():
 def test_seed_everything_none_is_allowed():
     seed_everything(None)
     seed_everything(42, deterministic=False)
+
+
+def test_rich_replay_preserves_bracketed_smiles():
+    from rich.console import Console
+
+    cfg = TuiConfig(smiles_list=["c1cc[nH]c1"])
+    commands = iter(["p", "q"])
+    console = Console(record=True, width=120)
+    assert run_rich_tui(cfg, input_fn=lambda _: next(commands), console=console) == 0
+    text = console.export_text()
+    assert "[r]un" in text
+    assert cfg.to_cli_command() in text
+
+
+def test_file_identity_counts_and_manual_replay(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from loqi import tui
+
+    path = tmp_path / "source.json"
+    path.write_text(json.dumps([{"name": "ethanol", "smiles": "CCO", "n_confs": 2}]))
+    cfg = TuiConfig()
+    cfg.load_file(path)
+    cfg.set_smiles(["CCO"])
+    assert cfg.names == ["ethanol"] and "--input" in cfg.to_cli_command()
+    model = SimpleNamespace(name="test", is_flow_model=True, device="cpu")
+    monkeypatch.setattr(tui, "load_model", lambda *a, **kw: model)
+
+    def generate(mols, counts, **kwargs):
+        assert mols[0].GetProp("_Name") == "ethanol"
+        assert counts == [2]
+        return [_embed("CCO", n_confs=counts[0])]
+
+    monkeypatch.setattr(tui, "generate_conformers", generate)
+    assert tui.execute_pipeline(cfg).total_conformers == 2
+    cfg.set_smiles(["CCN"])
+    assert cfg.names == ["CCN"] and not cfg.file_records
+    assert "--input" not in cfg.to_cli_command() and "--smiles CCN" in cfg.to_cli_command()
+    with pytest.raises(ValueError, match="at least one SMILES"):
+        cfg.set_smiles([])
+    assert not cfg.smiles_list
+
+
+def test_textual_keeps_running_request_isolated(monkeypatch):
+    import asyncio
+    from threading import Event
+
+    pytest.importorskip("textual")
+    from textual.app import App
+    from textual.widgets import Input
+
+    from loqi import tui
+
+    started, release = Event(), Event()
+    seen = []
+
+    def sample(cfg, **kwargs):
+        started.set()
+        assert release.wait(timeout=10)
+        seen.append((cfg.seed, cfg.smiles_list))
+        return TuiRunResult("fake", "cpu", [], 0, 0, 0, None)
+
+    async def exercise(app):
+        async with app.run_test(size=(120, 48)) as pilot:
+            app.action_run_sampling()
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                app.query_one("#smiles_in", Input).value = "CN"
+                app.query_one("#seed_in", Input).value = "56"
+                app.action_show_cli()
+                assert app.cfg.smiles_list == ["CN"]
+                app.action_run_sampling()
+            finally:
+                release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not app.sampling
+
+    monkeypatch.setattr(tui, "execute_pipeline", sample)
+    monkeypatch.setattr(App, "run", lambda self: asyncio.run(exercise(self)))
+    assert tui.run_tui(initial_smiles="CCO") == 0
+    assert seen == [(42, ["CCO"])]
+
+
+def test_preview_preserves_implicit_h_tetrahedral_center():
+    for smiles in ("C[C@H](O)F", "O=C1CCC(=O)N1[C@H]2CCC(=O)NC2=O"):
+        mol = Chem.MolFromSmiles(smiles)
+        assert Chem.MolToSmiles(_clean_spurious_stereo(mol)) == Chem.MolToSmiles(mol)

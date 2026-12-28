@@ -1,47 +1,33 @@
-# LoQI Conformer Generation App
+# LoQI conformer generation app
 
-A Streamlit web application for generating and analyzing molecular conformers using LoQI diffusion and flow-matching models.
+## Run locally
 
-## Usage
+Run these commands from the repository root in your Python environment.
 
 ```bash
-# Activate environment
-conda activate loqi
-
-# Run the app
+pip install -e ".[app,postprocess]"
 streamlit run app/app.py
 ```
 
-## Input
+For an existing editable LoQI installation, `pip install -r app/requirements.txt`
+installs the additional viewer and iRMSD dependencies. The model registry verifies
+and caches the selected checkpoint on first use. LoQI includes the AIMNet2
+wB97M/CPCM relaxation model.
 
-- **SMILES string**: Molecular structure (defaults to a "good" thalidomide example)
-- **Number of conformers**: 1-20 conformers to generate
-- **Model type**: Flow Matching v1.1.0 (default), Diffusion, or Flow Matching
-- **Sampling steps**:
-  - Diffusion: fixed at 25
-  - Flow Matching / Flow Matching v1.1.0: 1-100 (default 25)
-- **Postprocessing mode**:
-  - `none`
-  - `optimization`
-  - `optimization + irmsd unique set selection`
+## Generate and inspect conformers
 
-## Output
+1. Enter one SMILES per line and choose 1–200 conformers per molecule. The preview
+   shows the first molecule.
+2. Select a model. The default flow-matching model supports Euler and Heun with
+   the fast sampler. The legacy diffusion model uses 25 steps.
+3. Choose whether to relax with AIMNet2, deduplicate with iRMSD, use both, or
+   skip postprocessing. Relaxation skips disconnected structures and retains
+   their original coordinates without assigning energies.
+4. Select **Generate Conformers**. Choose a molecule and conformer to inspect
+   its 3D structure, energy and topology and stereo checks. Download the selected
+   conformer or the entire ensemble for that molecule as SDF.
 
-- **3D visualization** of the best conformer (topology + stereochemistry preserved)
-- **Energy statistics** (relative to minimum energy)
-- **Preservation metrics** (topology %, stereochemistry %)
-- **Generation time per structure** (seconds)
-- **Conformer table** with detailed analysis
-- **Downloadable SDF files** with energy annotations
-
-## Requirements
-
-### Model Files
-- Checkpoints (`loqi_flow_v1.1.0`, `loqi`, `loqi_flow`) are downloaded and verified automatically via `loqi.registry` (or loaded from `data/` if present locally)
-- AIMNet2 model (`src/megalodon/metrics/aimnet2/cpcm_model/wb97m_cpcms_v2_0.jpt`)
-
-### Python Packages
-Additional requirements for the app. 
-```bash
-pip install -r app/requirements.txt
-```
+The viewer initially selects the lowest-energy conformer that passes the checks,
+when available. Relative energies and the SDF minimum flag use the absolute minimum
+of the exported ensemble. Concurrent sessions share cached checkpoints. Sampling
+and relaxation requests run serially in each server process.

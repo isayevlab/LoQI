@@ -121,11 +121,16 @@ for molecule in molecules:
     print(molecule.GetNumConformers(), molecule.GetIntProp("loqi_failed"))
 ```
 
-The API returns one RDKit molecule per input SMILES, with explicit hydrogens by
-default. Non-finite samples are omitted and counted in `loqi_failed`. Invalid
-SMILES raise `ValueError`. Use `load_model()` once for repeated sampling:
+The API returns one RDKit molecule per input SMILES or RDKit molecule. It validates
+each molecule and adds explicit hydrogens by default. RDKit inputs keep their atom
+order and the original objects remain unchanged. Invalid inputs raise `ValueError`.
+Non-finite samples are omitted and counted in `loqi_failed`. LoQI samples all
+molecule sizes with the neural model, including molecules with just 2–4 atoms.
 
-All molecule sizes use LoQI, including 2–4 atoms; there is no RDKit fallback.
+Use `load_model()` once for repeated sampling. A loaded model caches the two most
+recent dense sampler configurations. Concurrent calls to `generate_conformers()`
+and AIMNet2 evaluation run serially within a process to protect random seeds,
+CUDA graph buffers and precision settings. For throughput, batch molecules in one call.
 
 ```python
 from loqi import generate_conformers, load_model
@@ -154,6 +159,7 @@ loqi download                              # Download default loqi_flow_v1.1.0 c
 loqi sample "CCO" -n 10 -o confs.sdf       # Positional SMILES or --smiles / --input
 loqi sample -i molecules.smi --device cuda --compile --relax --irmsd -o confs.sdf
 loqi relax -i raw.sdf --fmax 0.05 --energy-window 10.0 -o relaxed.sdf
+loqi dedup -i relaxed.sdf -o unique.sdf    # Use the lowest-energy record in each iRMSD cluster
 loqi check -i confs.sdf                    # 3D topology & index-aware stereo report
 loqi tui                                   # Interactive terminal UI (Textual or built-in Rich workbench)
 ```
@@ -167,11 +173,33 @@ Use `--model`, `--steps`, `--solver {euler,heun}`, `--batch-atoms`, `--c-chirali
 `--relax-batch-size`, `--irmsd`, `--energy-window`, `--top-k`, `--stereo-check`, `--topology-check`,
 `--summary-json`, or `--no-add-hs` to customize runs.
 
+#### Structure files and energy selection
+
+- `loqi check`, `loqi dedup` and `loqi relax` expect 3D SDF records. They group
+  records by title, reference SMILES and molecular graph including stereochemistry.
+  They align atom order before combining coordinates and keep custom tags with
+  their source conformer. Use `loqi sample` to generate conformers from 2D input.
+- AIMNet2 requires explicit hydrogen coordinates. Missing hydrogens cause an error
+  before relaxation. For molecules with implicit hydrogens, leave hydrogen addition
+  enabled during sampling.
+- `dedup --energy-prop FIELD` ranks duplicates by the supplied SDF field and preserves
+  its units. Only `Energy_kcal_mol` defines relative energies and `Is_Lowest_Energy`.
+  That flag identifies the absolute energy minimum even when the viewer prefers
+  a higher-energy conformer that passes the requested checks. An energy window
+  excludes nonfinite values, including ensembles with no finite energies.
+- `sample --strict` returns 1 for skipped inputs, failed samples, skipped relaxations
+  or failed requested checks, including conformers removed by quality filters.
+  Split output names are unique within a run.
+- `download --force` replaces a cached checkpoint only after the new file passes
+  checksum verification.
+
 #### Stereochemistry
 
-R/S conditioning and evaluation require four explicit bonded neighbors (including
-hydrogens); three-neighbor sulfoxide centers are excluded. For legacy carbon-only
-conditioning, use the app's `c_chirality` checkbox, CLI `--c-chirality`, or API
+R/S conditioning and evaluation require four explicit bonded neighbors, including
+hydrogens. The checker expands implicit hydrogens on a copy, preserves the stereo
+labels of 2D references and compares double bonds by mapped endpoints. A reference
+with a different molecular graph raises an error. Three-neighbor sulfoxide centers
+are excluded. For legacy carbon-only conditioning, use the app's `c_chirality` checkbox, CLI `--c-chirality`, or API
 `c_chirality=True`. E/Z conditioning is unchanged.
 
 App, sampling, and preprocessing share modern CIP ordering (RDKit >= 2026.03.1).
@@ -283,11 +311,11 @@ The repository includes a Streamlit interface for interactive conformer generati
     <img width="100%" alt="LoQI App" src="assets/app.png"/>
 </div>
 
-Use the app-specific installation and usage instructions from `app/README.md` (recommended, as app dependencies are separated from core training/inference dependencies).  
-Quick start from repo root:
+From the repository root, install LoQI with the optional app and iRMSD dependencies.
+See [the app guide](app/README.md) for usage details.
 
 ```bash
-pip install -r app/requirements.txt
+pip install -e ".[app,postprocess]"
 streamlit run app/app.py
 ```
 

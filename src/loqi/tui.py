@@ -14,7 +14,7 @@ import shlex
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,7 @@ from rdkit import Chem
 from loqi import __version__
 from loqi.analysis import (
     EnergyStats,
+    InputRecord,
     check_mol_stereochemistry,
     check_mol_topology,
     compute_energy_stats,
@@ -32,7 +33,7 @@ from loqi.analysis import (
     write_conformers,
 )
 from loqi.api import LoadedModel, generate_conformers, load_model
-from loqi.featurize import legacy_stereo_perception, prepare_molecule
+from loqi.featurize import legacy_stereo_perception, prepare_molecule, prepare_rdkit_molecule
 from loqi.postprocess import RelaxationStats, relax_conformers, select_unique_irmsd, sort_conformers_by_energy
 from loqi.registry import DEFAULT_MODEL, MODELS, default_cache_dir
 
@@ -76,6 +77,25 @@ class TuiConfig:
     irmsd_rthr: float = 0.125
     sort_by_energy: bool = True
     input_file: str | None = None
+    file_records: list[InputRecord] = field(default_factory=list)
+
+    def load_file(self, path: Path) -> None:
+        records = [r for r in load_input_records(input_path=path) if r.smiles]
+        if not records:
+            raise ValueError("No input molecules in file.")
+        self.input_file = str(path)
+        self.file_records = records
+        self.smiles_list = [r.smiles for r in records]
+        self.names = [r.name for r in records]
+
+    def set_smiles(self, items: list[str]) -> None:
+        if items != self.smiles_list:
+            self.input_file = None
+            self.file_records = []
+            self.smiles_list = items
+            self.names = list(items)
+        if not items:
+            raise ValueError("Enter at least one SMILES.")
 
     def to_cli_command(self, output: str = "conformers.sdf") -> str:
         """Format the exact equivalent ``loqi sample ...`` CLI invocation."""
@@ -92,7 +112,7 @@ class TuiConfig:
             parts.extend(["--device", shlex.quote(self.device)])
         if self.n_confs != 10:
             parts.extend(["--n-confs", str(self.n_confs)])
-        if self.steps != 25:
+        if self.steps != 25 and self.model != "loqi":
             parts.extend(["--steps", str(self.steps)])
         if self.solver != "euler":
             parts.extend(["--solver", self.solver])
@@ -182,11 +202,16 @@ def execute_pipeline(
     valid_mols: list[Chem.Mol] = []
     valid_smiles: list[str] = []
     valid_names: list[str] = []
+    counts: list[int] = []
     with legacy_stereo_perception():
         for idx, smi in enumerate(cfg.smiles_list):
             name = cfg.names[idx] if idx < len(cfg.names) else smi
+            record = cfg.file_records[idx] if cfg.file_records else None
             try:
-                m, _ = prepare_molecule(smi, add_hs=cfg.add_hs)
+                if record is not None and record.mol is not None:
+                    m = prepare_rdkit_molecule(record.mol, add_hs=cfg.add_hs)
+                else:
+                    m, _ = prepare_molecule(smi, add_hs=cfg.add_hs)
             except ValueError as exc:
                 warn_list.append(f"Skipped {name}: {exc}")
                 continue
@@ -194,6 +219,10 @@ def execute_pipeline(
             valid_mols.append(m)
             valid_smiles.append(smi)
             valid_names.append(name)
+            count = record.n_confs if record is not None and record.n_confs is not None else cfg.n_confs
+            if count < 1:
+                raise ValueError(f"Conformer count for {name!r} must be at least 1.")
+            counts.append(count)
 
     if not valid_mols:
         raise ValueError("No valid SMILES to sample.")
@@ -201,31 +230,16 @@ def execute_pipeline(
     ref_mols = [Chem.Mol(m) for m in valid_mols]
     dev_arg = None if cfg.device == "auto" else cfg.device
 
-    cache_key = (
-        cfg.model,
-        cfg.device,
-        cfg.precision,
-        cfg.fast,
-        cfg.compile_model,
-        cfg.use_cuda_graphs,
-    )
+    cache_key = (cfg.model, cfg.device)
     loaded = model_cache.get(cache_key) if model_cache is not None else None
     if loaded is None:
         status(f"Loading model {cfg.model} ({cfg.device})...")
-        loaded = load_model(
-            cfg.model,
-            device=dev_arg,
-            progress=False,
-            precision=cfg.precision,
-            fast=cfg.fast,
-            compile_model=cfg.compile_model,
-            use_cuda_graphs=cfg.use_cuda_graphs,
-        )
+        loaded = load_model(cfg.model, device=dev_arg, progress=False)
         if model_cache is not None:
             model_cache[cache_key] = loaded
 
     t0 = time.perf_counter()
-    status(f"Sampling {len(valid_mols)} molecule(s) x {cfg.n_confs} confs ({cfg.solver}, {cfg.steps} steps)...")
+    status(f"Sampling {sum(counts)} conformers for {len(valid_mols)} molecule(s)...")
 
     def _on_batch(b_idx: int, total_b: int, _b_size: int) -> None:
         status(f"Sampling batch {b_idx}/{total_b}...")
@@ -238,8 +252,12 @@ def execute_pipeline(
 
     mols = generate_conformers(
         valid_mols,
-        cfg.n_confs,
+        counts,
         model=loaded,
+        precision=cfg.precision,
+        fast=cfg.fast,
+        compile_model=cfg.compile_model,
+        use_cuda_graphs=cfg.use_cuda_graphs,
         seed=cfg.seed,
         steps=effective_steps,
         add_hs=cfg.add_hs,
@@ -390,14 +408,9 @@ def _build_initial_config(
 ) -> TuiConfig:
     cfg = TuiConfig(model=model, device=device or "auto")
     if input_path is not None:
-        recs = load_input_records(input_path=input_path)
-        if recs:
-            cfg.smiles_list = [r.smiles for r in recs if r.smiles]
-            cfg.names = [r.name for r in recs if r.smiles]
-            cfg.input_file = str(input_path)
-    elif initial_smiles:
-        cfg.smiles_list = [initial_smiles.strip()]
-        cfg.names = [initial_smiles.strip()]
+        cfg.load_file(input_path.expanduser())
+    elif initial_smiles is not None:
+        cfg.set_smiles(initial_smiles.split())
     return cfg
 
 
@@ -409,6 +422,7 @@ def _render_rich_dashboard(
     active_conf_idx: int,
 ) -> None:
     from rich.columns import Columns
+    from rich.markup import escape
     from rich.panel import Panel
     from rich.table import Table
 
@@ -417,16 +431,16 @@ def _render_rich_dashboard(
     if len(cfg.smiles_list) == 1:
         if mol_info.valid:
             smi_line = (
-                f"[bold green]✓[/] {first_smi}\n"
+                f"[bold green]✓[/] {escape(first_smi)}\n"
                 f"Formula: [bold]{mol_info.formula}[/] | Heavy: {mol_info.n_heavy} | "
                 f"Total (+H): {mol_info.n_atoms_with_h} | Charge: {mol_info.formal_charge:+d} | "
                 f"R/S: {mol_info.n_rs_specified} | E/Z: {mol_info.n_ez_specified} | "
                 f"RotBonds: {mol_info.n_rotatable_bonds}"
             )
         else:
-            smi_line = f"[bold red]✗[/] {first_smi} — {mol_info.error}"
+            smi_line = f"[bold red]✗[/] {escape(first_smi)} — {escape(str(mol_info.error))}"
     else:
-        smi_line = f"[bold cyan]{len(cfg.smiles_list)} molecules loaded[/] (first: {first_smi})"
+        smi_line = f"[bold cyan]{len(cfg.smiles_list)} molecules loaded[/] (first: {escape(first_smi)})"
 
     cfg_line = (
         f"Model: [bold]{cfg.model}[/] | Device: [bold]{cfg.device}[/] | Confs: [bold]{cfg.n_confs}[/] | "
@@ -452,7 +466,7 @@ def _render_rich_dashboard(
     n_confs = mr.mol.GetNumConformers()
     c_idx = max(0, min(active_conf_idx, max(n_confs - 1, 0)))
 
-    table = Table(title=f"Molecule {m_idx + 1}/{len(result.molecules)}: {mr.name} ({n_confs} confs)")
+    table = Table(title=f"Molecule {m_idx + 1}/{len(result.molecules)}: {escape(mr.name)} ({n_confs} confs)")
     table.add_column("#", justify="right", style="bold")
     table.add_column("Energy (kcal/mol)", justify="right")
     table.add_column("ΔE (kcal/mol)", justify="right")
@@ -495,7 +509,7 @@ def _render_rich_dashboard(
         + f") | Topo: {topo_pct:.1f}%{stereo_part}[/]"
     )
     for w in result.warnings:
-        console.print(f"[yellow]warning:[/] {w}")
+        console.print(f"[yellow]warning:[/] {escape(w)}")
 
 
 def _edit_config_interactive(cfg: TuiConfig, ask: Callable[[str], str], emit: Callable[[str], None]) -> None:
@@ -588,7 +602,7 @@ def run_rich_tui(
 
     def emit(msg: str) -> None:
         if console is not None:
-            console.print(msg)
+            console.print(msg, markup=False, highlight=False, soft_wrap=True)
         else:
             print(msg)
 
@@ -602,12 +616,7 @@ def run_rich_tui(
             _render_rich_dashboard(console, cfg, result, active_mol_idx, active_conf_idx)
         else:
             emit(f"=== LoQI v{__version__} TUI | model={cfg.model} | smiles={cfg.smiles_list[0]} ===")
-        emit(
-            "[bold]Actions:[/] [r]un  [s]miles  [f]ile  [c]onfig  [v]iew conf  [m]ol  "
-            "[e]xport  [p]rint CLI  [d]iagnostics  [q]uit"
-            if console is not None
-            else "Actions: [r]un [s]miles [f]ile [c]onfig [v]iew [m]ol [e]xport [p]rint CLI [d]iagnostics [q]uit"
-        )
+        emit("Actions: [r]un [s]miles [f]ile [c]onfig [v]iew [m]ol [e]xport [p]rint CLI [d]iagnostics [q]uit")
         try:
             cmd = input_fn("loqi> ").strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -620,25 +629,20 @@ def run_rich_tui(
             raw = input_fn("SMILES (space/comma separated for batch)> ").strip()
             if raw:
                 items = [t.strip() for t in raw.replace(",", " ").split() if t.strip()]
-                cfg.smiles_list = items
-                cfg.names = list(items)
-                cfg.input_file = None
+                if not items:
+                    emit("Enter at least one SMILES.")
+                    continue
+                cfg.set_smiles(items)
                 active_mol_idx = 0
                 active_conf_idx = 0
         elif cmd in {"f", "file"}:
             raw = input_fn("Input file path (.smi/.sdf/.csv/.tsv/.json)> ").strip()
             if raw:
                 try:
-                    recs = load_input_records(input_path=Path(raw).expanduser())
-                    if not recs:
-                        emit("No records found in file.")
-                    else:
-                        cfg.smiles_list = [r.smiles for r in recs if r.smiles]
-                        cfg.names = [r.name for r in recs if r.smiles]
-                        cfg.input_file = raw
-                        active_mol_idx = 0
-                        active_conf_idx = 0
-                        emit(f"Loaded {len(cfg.smiles_list)} molecules from {raw}.")
+                    cfg.load_file(Path(raw).expanduser())
+                    active_mol_idx = 0
+                    active_conf_idx = 0
+                    emit(f"Loaded {len(cfg.smiles_list)} molecules from {raw}.")
                 except Exception as exc:
                     emit(f"Error loading file: {exc}")
         elif cmd in {"c", "config"}:
@@ -734,6 +738,7 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
             self.model_cache: dict[tuple[Any, ...], LoadedModel] = {}
             self.result: TuiRunResult | None = None
             self.active_mol_idx = 0
+            self.sampling = False
 
         def compose(self) -> ComposeResult:
             yield Header()
@@ -741,7 +746,7 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
                 with VerticalScroll(id="sidebar"):
                     yield Label("SMILES (comma-separated for batch):")
                     yield Input(value=", ".join(self.cfg.smiles_list), id="smiles_in")
-                    yield Static("", id="smiles_status")
+                    yield Static("", id="smiles_status", markup=False)
                     yield Label("Model:")
                     yield Select([(m, m) for m in MODELS], value=self.cfg.model, id="model_sel")
                     yield Label("Solver / Precision:")
@@ -800,15 +805,13 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
                 badge.update(f"✗ {info.error}")
 
         def on_input_changed(self, event: Input.Changed) -> None:
-            if event.input.id == "smiles_in":
+            if event.input.id == "smiles_in" and not self.sampling:
                 self._refresh_smiles_preview()
 
         def _sync_cfg_from_widgets(self) -> None:
             raw = self.query_one("#smiles_in", Input).value
             items = [s.strip() for s in raw.split(",") if s.strip()]
-            if items:
-                self.cfg.smiles_list = items
-                self.cfg.names = list(items)
+            self.cfg.set_smiles(items)
             self.cfg.model = str(self.query_one("#model_sel", Select).value)
             self.cfg.solver = str(self.query_one("#solver_sel", Select).value)
             self.cfg.precision = str(self.query_one("#prec_sel", Select).value)
@@ -827,8 +830,13 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
                 self.action_export_sdf()
 
         def action_show_cli(self) -> None:
-            self._sync_cfg_from_widgets()
-            self.query_one("#log_panel", Log).write_line(f"CLI: {self.cfg.to_cli_command()}")
+            log = self.query_one("#log_panel", Log)
+            try:
+                self._sync_cfg_from_widgets()
+            except ValueError as exc:
+                log.write_line(f"Invalid input: {exc}")
+                return
+            log.write_line(f"CLI: {self.cfg.to_cli_command()}")
 
         def action_export_sdf(self) -> None:
             log = self.query_one("#log_panel", Log)
@@ -840,28 +848,40 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
             log.write_line(f"Exported {n} conformer(s) to {out.resolve()}")
 
         def action_run_sampling(self) -> None:
+            if self.sampling:
+                return
             try:
                 self._sync_cfg_from_widgets()
             except ValueError as exc:
                 self.query_one("#log_panel", Log).write_line(f"Invalid input: {exc}")
                 return
-            self._run_worker()
+            self._set_sampling(True)
+            # Widget changes replace the input lists, so each run keeps its
+            # original records and settings even if the user edits the form.
+            self._run_worker(replace(self.cfg), self.query_one("#log_panel", Log))
+
+        def _set_sampling(self, active: bool) -> None:
+            self.sampling = active
+            self.query_one("#run_btn", Button).disabled = active
+            if not active:
+                self._refresh_smiles_preview()
 
         @work(thread=True)
-        def _run_worker(self) -> None:
-            log = self.query_one("#log_panel", Log)
+        def _run_worker(self, snapshot: TuiConfig, log: Log) -> None:
             try:
                 res = execute_pipeline(
-                    self.cfg,
+                    snapshot,
                     model_cache=self.model_cache,
-                    on_status=lambda m: self.call_from_thread(log.write_line, m),
+                    on_status=lambda m: self.call_later(log.write_line, m),
                 )
-                self.result = res
-                self.call_from_thread(self._populate_results, res)
+                self.call_later(self._populate_results, res)
             except Exception as exc:
-                self.call_from_thread(log.write_line, f"Error: {exc}")
+                self.call_later(log.write_line, f"Error: {exc}")
+            finally:
+                self.call_later(self._set_sampling, False)
 
         def _populate_results(self, res: TuiRunResult) -> None:
+            self.result = res
             table = self.query_one("#confs_table", DataTable)
             table.clear()
             if not res.molecules:

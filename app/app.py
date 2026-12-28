@@ -13,10 +13,6 @@ import streamlit as st
 import streamlit.components.v1 as components
 from rdkit import Chem
 
-from app.utils import (
-    render_molecule_svg,
-    safe_filename_from_smiles,
-)
 from loqi.analysis import (
     check_mol_stereochemistry,
     check_mol_topology,
@@ -32,6 +28,7 @@ from loqi.postprocess import (
     select_unique_irmsd,
     sort_conformers_by_energy,
 )
+from loqi.preview import render_molecule_svg, safe_filename_from_smiles
 
 POSTPROCESS_NONE = "none"
 POSTPROCESS_OPT = "optimization"
@@ -73,24 +70,10 @@ def is_irmsd_enabled(postprocess_mode: str) -> bool:
     return postprocess_mode in {POSTPROCESS_IRMSD, POSTPROCESS_OPT_IRMSD}
 
 
-@st.cache_resource
-def get_loaded_model(
-    registry_name: str,
-    *,
-    precision: str,
-    fast: bool,
-    compile_model: bool,
-    use_cuda_graphs: bool,
-) -> LoadedModel:
-    """Load and cache a LoQI model using the standard verified registry API."""
-    return load_model(
-        registry_name,
-        precision=precision,
-        fast=fast,
-        compile_model=compile_model,
-        use_cuda_graphs=use_cuda_graphs,
-        progress=False,
-    )
+@st.cache_resource(max_entries=len(MODEL_MAP))
+def get_loaded_model(registry_name: str) -> LoadedModel:
+    """Share one checkpoint per model. Engine options belong to each sampling call."""
+    return load_model(registry_name, progress=False)
 
 
 def render_2d_preview(smiles: str) -> None:
@@ -314,7 +297,7 @@ def render_generation_results(results: dict[str, Any]) -> None:
                     "Stereo": ("✓" if stereo_ok[i] else "✗") if has_stereo else "—",
                 }
             )
-        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        st.dataframe(pd.DataFrame(rows), hide_index=True)
 
         all_sdf = mol_to_sdf_string(
             mol,
@@ -395,13 +378,7 @@ def main() -> None:
 
         ref_mols = [Chem.Mol(m) for m in valid_mols]
         with st.spinner(f"Loading {sidebar_cfg.model_label}..."):
-            loaded = get_loaded_model(
-                sidebar_cfg.registry_name,
-                precision=sidebar_cfg.precision,
-                fast=sidebar_cfg.fast,
-                compile_model=sidebar_cfg.compile_model,
-                use_cuda_graphs=sidebar_cfg.use_cuda_graphs,
-            )
+            loaded = get_loaded_model(sidebar_cfg.registry_name)
 
         t0 = time.perf_counter()
         spin_msg = (
@@ -414,6 +391,10 @@ def main() -> None:
                 n_confs,
                 model=loaded,
                 seed=sidebar_cfg.seed,
+                precision=sidebar_cfg.precision,
+                fast=sidebar_cfg.fast,
+                compile_model=sidebar_cfg.compile_model,
+                use_cuda_graphs=sidebar_cfg.use_cuda_graphs,
                 steps=sidebar_cfg.n_steps,
                 add_hs=True,
                 batch_atoms=sidebar_cfg.batch_atoms,

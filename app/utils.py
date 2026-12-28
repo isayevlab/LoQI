@@ -9,71 +9,18 @@ from collections.abc import Sequence
 import numpy as np
 import torch
 from rdkit import Chem
-from rdkit.Chem import rdDepictor
-from rdkit.Chem.Draw import rdMolDraw2D
 
 from loqi import featurize
 from loqi.analysis import (
     check_mol_stereochemistry,
     check_mol_topology,
     compute_energy_stats,
-    safe_filename,
 )
 from loqi.api import LoadedModel, generate_conformers
 from loqi.postprocess import select_unique_irmsd
-from megalodon.data.stereo import is_supported_tetrahedral_center
+from loqi.preview import _clean_spurious_stereo as _clean_spurious_stereo
+from loqi.preview import render_molecule_svg, safe_filename_from_smiles
 from megalodon.metrics.conformer_evaluation_callback import convert_coords_to_np, write_coords_to_mol
-from megalodon.metrics.preserved_stereo import check_stereochemistry_match
-
-
-def _clean_spurious_stereo(mol: Chem.Mol) -> Chem.Mol:
-    """Keep supported tetrahedral stereocenters (C, N, P, S, Si, etc.) and E/Z stereo."""
-    mol = Chem.RWMol(mol)
-    Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
-    true_centers = {
-        idx
-        for idx, _ in Chem.FindMolChiralCenters(mol, includeUnassigned=False)
-        if is_supported_tetrahedral_center(mol.GetAtomWithIdx(idx))
-    }
-    for atom in mol.GetAtoms():
-        if atom.GetIdx() not in true_centers:
-            atom.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
-    return Chem.Mol(mol)
-
-
-def render_molecule_svg(smiles: str, width: int = 900, height: int = 320) -> str | None:
-    """Render a molecule as a styled RDKit SVG."""
-    ps = Chem.SmilesParserParams()
-    ps.removeHs = False
-    mol = Chem.MolFromSmiles(smiles, ps)
-    if mol is None:
-        return None
-
-    Chem.SanitizeMol(mol)
-    Chem.Kekulize(mol, clearAromaticFlags=True)
-    mol = Chem.RemoveAllHs(mol)
-    mol = _clean_spurious_stereo(mol)
-    rdDepictor.Compute2DCoords(mol)
-    num_atoms = mol.GetNumAtoms()
-
-    bond_line_width = 3.0
-    if num_atoms > 140:
-        bond_line_width /= 4.0
-    elif num_atoms > 70:
-        bond_line_width /= 2.0
-
-    drawer = rdMolDraw2D.MolDraw2DSVG(width, height)
-    opts = drawer.drawOptions()
-    opts.bondLineWidth = bond_line_width
-    opts.baseFontSize = 0.9
-    opts.minFontSize = 14
-    opts.maxFontSize = 32
-    opts.padding = 0.05
-    opts.addStereoAnnotation = True
-    opts.clearBackground = True
-    drawer.DrawMolecule(mol)
-    drawer.FinishDrawing()
-    return drawer.GetDrawingText()
 
 
 def mol_to_torch_geometric_simple(mol: Chem.Mol, smiles: str, *, c_chirality: bool = False):
@@ -244,11 +191,6 @@ def create_sdf_content(molecules, energies_kcal=None, min_energy=None) -> str:
     return buf.getvalue()
 
 
-def safe_filename_from_smiles(smiles: str, suffix: str = "") -> str:
-    """Create a safe filename from a SMILES string."""
-    return f"{safe_filename(smiles, max_length=50)}{suffix}"
-
-
 def get_energy_statistics(energies_kcal, topology_results=None, stereo_results=None):
     """Calculate energy statistics relative to the per-molecule minimum safely."""
     arr = np.asarray(energies_kcal, dtype=float)
@@ -339,21 +281,9 @@ def check_stereochemistry_preservation(generated_molecules, reference_molecules)
         if mol is None or ref_mol is None:
             preserved_stereo.append(False)
             continue
-        res = check_stereochemistry_match(
-            mol,
-            ref_mol,
-            allow_enantiomer_inversion=False,
-            assign_mol_from_3d=True,
-            assign_ref_from_3d=ref_mol.GetNumConformers() > 0,
-        )
-        if res is None:
-            preserved_stereo.append(False)
-            continue
-        if res["has_rs"] or res["has_ez"]:
-            has_stereo = True
-            preserved_stereo.append(bool(res["rs_match"] and res["ez_match"]))
-        else:
-            preserved_stereo.append(True)
+        has_labels, flags, _ = check_mol_stereochemistry(mol, ref_mol)
+        has_stereo |= has_labels
+        preserved_stereo.append(bool(flags and flags[0]))
 
     preserved_count = sum(preserved_stereo)
     total_count = len(preserved_stereo)
