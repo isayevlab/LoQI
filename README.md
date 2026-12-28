@@ -141,20 +141,22 @@ molecules = generate_conformers(
 ```
 
 `steps` defaults to 25 (`loqi_flow_v1.1.0` and `loqi_flow` support variable step counts and
-`solver="euler"` or `"heun"`; keep `steps=25` for the legacy `loqi` diffusion checkpoint).
-Lower `batch_atoms` to reduce memory use; it is an adaptive budget at a reference size of
-50 atoms, with a default of 7500.
+`solver="euler"` or `"heun"`; try `--solver heun --steps 8` or `--steps 15` for 18–21× faster
+throughput, and add `--relax` for AIMNet2 wB97M/CPCM cleanup on large macrocycles with N > 85;
+keep `steps=25` for the legacy `loqi` diffusion checkpoint). Lower `batch_atoms` to reduce memory
+use; the fast GPU engine defaults to an L2-friendly budget of 3750 atoms at reference size 50.
 
 ```bash
 loqi download
 loqi sample --smiles "CCO" --n-confs 10 --output confs.sdf
-loqi sample --input molecules.smi --device cuda --compile --output confs.sdf
+loqi sample --input molecules.smi --device cuda --compile --relax --output confs.sdf
 ```
 
 The CLI skips invalid SMILES and writes one SDF record per conformer, with
-`loqi_model` and `loqi_conformer_id` properties. Use `--model`, `--steps`,
-`--batch-atoms`, `--c-chirality`, `--precision {auto,bf16,fp32}`, `--compile`,
-`--cuda-graphs`, `--solver {euler,heun}`, or `--no-add-hs` to adjust sampling.
+`loqi_model`, `loqi_conformer_id`, and (with `--relax`) `Energy_kcal_mol` properties.
+Use `--model`, `--steps`, `--batch-atoms`, `--c-chirality`, `--precision {auto,bf16,fp32}`,
+`--compile`, `--cuda-graphs`, `--solver {euler,heun}`, `--relax`, `--irmsd`, or `--no-add-hs`
+to adjust sampling.
 
 #### Stereochemistry
 

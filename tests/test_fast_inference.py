@@ -246,3 +246,109 @@ def test_prepare_for_aimnet_chunked_respects_max_size_spread():
     assert len(chunks) == 2
     assert batches[0]["coord"].shape[1] == 9
     assert batches[1]["coord"].shape[1] == 50
+
+
+def test_data_to_dense_graph_scatter_reduce_matches_coalesce_on_3ring_stereo():
+    """Verify fast scatter_reduce_ edge builder matches legacy coalesce min/max on 3-ring stereo."""
+    from torch_geometric.utils import coalesce, sort_edge_index
+
+    data = _prepare_heterogeneous_data(["C[C@H]1O[C@@H]1C"])[0]
+    for preserve in (False, True):
+        g = data_to_dense_graph(data, mol_idx=0, preserve_stereo_edges=preserve)
+        ei, ea = sort_edge_index(data.edge_index.long(), data.edge_attr.long(), sort_by_row=False)
+        ei, ea = coalesce(ei, ea, reduce="max" if preserve else "min")
+        expected = torch.zeros((g.n_atoms, g.n_atoms), dtype=torch.long)
+        offdiag = ei[0] != ei[1]
+        expected[ei[0, offdiag], ei[1, offdiag]] = ea[offdiag]
+        assert torch.equal(g.edge_mat, expected)
+
+
+def test_greedy_eager_packing_minimizes_padding_and_stores_unique_graphs():
+    smiles = [
+        "CCO",
+        "CCCO",
+        "CCCCO",
+        "CC(=O)Oc1ccccc1C(=O)O",
+        "COc1ccc2[nH]c(S(=O)Cc3ncc(C)c(OC)c3C)nc2c1",
+    ]
+    data_list = _prepare_heterogeneous_data(smiles)
+    graphs = [data_to_dense_graph(d, mol_idx=i) for i, d in enumerate(data_list)]
+    batches = pack_dense_batches(graphs, n_confs=10, edge_budget=187_500, use_buckets=False, max_size_spread=8)
+
+    # Every batch must store only unique graphs (U << B when n_confs=10) and keep padding tiny.
+    real_edges = sum(sum(n * (n - 1) for n in b.atom_counts) for b in batches)
+    pad_edges = sum(b.batch_size * b.pad_size * (b.pad_size - 1) for b in batches)
+    waste_pct = 100.0 * (1.0 - real_edges / pad_edges)
+    assert waste_pct < 15.0
+    assert any(b.unique_h_idx.shape[0] < b.batch_size for b in batches)
+    assert sum(b.batch_size for b in batches) == len(smiles) * 10
+
+
+def test_index_aware_stereo_handles_partially_specified_molecules():
+    """Unspecified racemic centers in input SMILES must not cause false-negative stereo failures."""
+    from megalodon.metrics.preserved_stereo import check_stereochemistry_match
+
+    # 1 specified center [C@H] + 1 unspecified center C(C)Cl
+    ref = Chem.AddHs(Chem.MolFromSmiles("C[C@H](O)C(C)Cl"))
+    # Build two 3D conformers that both match the specified [C@H] center but differ at the unspecified center
+    for smi_3d in ["C[C@H](O)[C@H](C)Cl", "C[C@H](O)[C@@H](C)Cl"]:
+        gen = Chem.AddHs(Chem.MolFromSmiles(smi_3d))
+        assert AllChem.EmbedMolecule(gen, randomSeed=42) == 0
+        res = check_stereochemistry_match(
+            gen, ref, allow_enantiomer_inversion=False, assign_mol_from_3d=True, assign_ref_from_3d=False
+        )
+        assert res is not None
+        assert res["has_rs"] is True
+        assert res["rs_total_centers"] == 1
+        assert res["rs_match"] is True
+
+    # Flipping the specified center must fail when allow_enantiomer_inversion=False
+    flipped = Chem.AddHs(Chem.MolFromSmiles("C[C@@H](O)[C@H](C)Cl"))
+    assert AllChem.EmbedMolecule(flipped, randomSeed=42) == 0
+    res_flip = check_stereochemistry_match(
+        flipped, ref, allow_enantiomer_inversion=False, assign_mol_from_3d=True, assign_ref_from_3d=False
+    )
+    assert res_flip is not None and res_flip["rs_match"] is False
+
+
+def test_relax_conformers_cpu_smoke():
+    from loqi.postprocess import relax_conformers
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+    assert AllChem.EmbedMolecule(mol, randomSeed=42) == 0
+    relaxed, energies = relax_conformers([mol], fmax=0.1, max_nstep=15, batch_size=2, device="cpu")
+    assert len(relaxed) == 1 and relaxed[0].GetNumConformers() == 1
+    assert len(energies) == 1 and len(energies[0]) == 1 and np.isfinite(energies[0][0])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for shared graph pool LRU test")
+def test_cuda_graph_shared_pool_and_lru_eviction():
+    from loqi.api import load_config
+
+    cfg = load_config("loqi_flow.yaml")
+    cfg.dynamics.model_args.num_layers = 1
+    cfg.dynamics.model_args.invariant_node_feat_dim = 32
+    cfg.dynamics.model_args.invariant_edge_feat_dim = 16
+    cfg.dynamics.model_args.n_vector_features = 16
+    cfg.dynamics.model_args.dist_size = 4
+    cfg.dynamics.model_args.num_heads = 4
+    model = Graph3DInterpolantModel(
+        loss_params=cfg.loss,
+        optimizer_params=cfg.optimizer,
+        lr_scheduler_params=cfg.lr_scheduler,
+        dynamics_params=cfg.dynamics,
+        interpolant_params=cfg.interpolant,
+        sampling_params=cfg.sample,
+        batch_preprocessor=BatchPreProcessor(False, 1.0),
+    ).cuda().eval()
+
+    sampler = FastDenseSampler(model, precision="bf16", use_cuda_graphs=True, max_cuda_graphs=2)
+    assert sampler._graph_pool is not None
+    # Trigger 3 distinct (B, N_pad) shapes and verify LRU cap keeps <= 2 cached
+    for smi in ["[H][H]", "CC(=O)Oc1ccccc1C(=O)O", "COc1ccc2[nH]c(S(=O)Cc3ncc(C)c(OC)c3C)nc2c1"]:
+        d = _prepare_heterogeneous_data([smi])[0]
+        g = data_to_dense_graph(d, mol_idx=0)
+        _ = sampler.sample_graphs([g], n_confs=1, timesteps=2)
+    assert len(sampler._cuda_graphs) <= 2
+    sampler.clear_cuda_graphs()
+    assert len(sampler._cuda_graphs) == 0
