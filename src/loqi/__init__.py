@@ -3,6 +3,7 @@
 from importlib.metadata import PackageNotFoundError, version
 
 from loqi.api import LoadedModel, generate_conformers, load_model
+from loqi.postprocess import relax_conformers, select_unique_irmsd
 from loqi.registry import DEFAULT_MODEL, MODELS, ModelEntry, checkpoint_path
 
 try:
@@ -19,4 +20,6 @@ __all__ = [
     "checkpoint_path",
     "generate_conformers",
     "load_model",
+    "relax_conformers",
+    "select_unique_irmsd",
 ]

@@ -73,7 +73,37 @@ def build_parser() -> argparse.ArgumentParser:
         "--solver",
         choices=("euler", "heun"),
         default="euler",
-        help="ODE solver for flow-matching models (default: euler).",
+        help="ODE solver for flow-matching models (default: euler; try heun with --steps 8 for large macrocycles).",
+    )
+    sample.add_argument(
+        "--relax",
+        action="store_true",
+        default=False,
+        help="Relax generated conformers with bundled AIMNet2 wB97M/CPCM and annotate Energy_kcal_mol.",
+    )
+    sample.add_argument(
+        "--relax-fmax",
+        type=float,
+        default=0.05,
+        help="AIMNet2 FIRE force threshold in eV/A when --relax is set (default: 0.05).",
+    )
+    sample.add_argument(
+        "--relax-steps",
+        type=int,
+        default=250,
+        help="Maximum AIMNet2 FIRE steps per conformer when --relax is set (default: 250).",
+    )
+    sample.add_argument(
+        "--irmsd",
+        action="store_true",
+        default=False,
+        help="Prune duplicate conformers per molecule using irmsd (requires `loqi[postprocess]`).",
+    )
+    sample.add_argument(
+        "--irmsd-rthr",
+        type=float,
+        default=0.125,
+        help="RMSD threshold in A for --irmsd deduplication (default: 0.125).",
     )
 
     download = sub.add_parser("download", help="Download a registered checkpoint into the cache and print its path.")
@@ -152,14 +182,41 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
         solver=args.solver,
     )
 
+    energies_per_mol: list[list[float]] | None = None
+    if args.relax:
+        from loqi.postprocess import relax_conformers
+
+        mols, energies_per_mol = relax_conformers(
+            mols,
+            fmax=args.relax_fmax,
+            max_nstep=args.relax_steps,
+            device=loaded.device,
+        )
+
+    if args.irmsd:
+        from loqi.postprocess import select_unique_irmsd
+
+        deduped = []
+        deduped_energies: list[list[float]] | None = [] if energies_per_mol is not None else None
+        for idx, mol in enumerate(mols):
+            pruned, keep = select_unique_irmsd(mol, rthr=args.irmsd_rthr)
+            deduped.append(pruned)
+            if deduped_energies is not None and energies_per_mol is not None:
+                deduped_energies.append([energies_per_mol[idx][k] for k in keep])
+        mols = deduped
+        energies_per_mol = deduped_energies
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     n_written = 0
     with Chem.SDWriter(str(args.output)) as writer:
-        for smi, mol in zip(valid, mols, strict=True):
+        for mol_idx, (smi, mol) in enumerate(zip(valid, mols, strict=True)):
             mol.SetProp("_Name", smi)
             mol.SetProp("loqi_model", loaded.name)
-            for conf in mol.GetConformers():
+            mol_energies = energies_per_mol[mol_idx] if energies_per_mol is not None else None
+            for conf_pos, conf in enumerate(mol.GetConformers()):
                 mol.SetIntProp("loqi_conformer_id", conf.GetId())
+                if mol_energies is not None and conf_pos < len(mol_energies):
+                    mol.SetProp("Energy_kcal_mol", f"{mol_energies[conf_pos]:.4f}")
                 writer.write(mol, confId=conf.GetId())
                 n_written += 1
     n_failed = sum(mol.GetIntProp("loqi_failed") for mol in mols)

@@ -3,6 +3,8 @@ from typing import Dict, List, Optional, Tuple
 from rdkit import Chem
 from megalodon.data.stereo import assign_modern_cip, is_supported_tetrahedral_center
 
+_REFLECT_CIP = {"R": "S", "S": "R"}
+
 
 def prepare_mol_for_conformer_eval(mol: Chem.Mol, assign_from_3d: bool = False) -> Optional[Chem.Mol]:
     """Return a sanitized Kekule-form molecule for conformer-level evaluation."""
@@ -22,33 +24,105 @@ def prepare_mol_for_conformer_eval(mol: Chem.Mol, assign_from_3d: bool = False) 
     return mol
 
 
-def get_stereochemistry_descriptor(mol: Chem.Mol) -> Tuple[str, str, str]:
-    """Generate stereochemistry descriptor for a molecule."""
+def get_indexed_stereochemistry(mol: Chem.Mol) -> Tuple[Dict[int, str], Dict[int, str]]:
+    """Return atom-indexed R/S/r/s and bond-indexed E/Z stereochemistry maps.
+
+    Indexing by atom/bond ID prevents false negatives when an input SMILES leaves
+    some stereocenters unspecified/racemic (which receive 3D labels after embedding).
+    """
     assign_modern_cip(mol)
-    rs_descriptor = []
+    rs_map: Dict[int, str] = {}
     for atom in mol.GetAtoms():
-        if is_supported_tetrahedral_center(atom) and atom.HasProp('_CIPCode'):
-            rs_descriptor.append(atom.GetProp('_CIPCode'))
+        if is_supported_tetrahedral_center(atom) and atom.HasProp("_CIPCode"):
+            rs_map[atom.GetIdx()] = atom.GetProp("_CIPCode")
 
-    # Reflection swaps absolute R/S, not pseudoasymmetric r/s.
-    inv_rs_descriptor = ''.join({'R': 'S', 'S': 'R'}.get(i, i) for i in rs_descriptor)
-    rs_descriptor = ''.join(rs_descriptor)
-
-    ez_descriptor = []
+    ez_map: Dict[int, str] = {}
     for bond in mol.GetBonds():
-        if bond.GetStereo() == Chem.BondStereo.STEREOE:
-            ez_descriptor.append('E')
-        elif bond.GetStereo() == Chem.BondStereo.STEREOZ:
-            ez_descriptor.append('Z')
+        stereo = bond.GetStereo()
+        if stereo == Chem.BondStereo.STEREOE:
+            ez_map[bond.GetIdx()] = "E"
+        elif stereo == Chem.BondStereo.STEREOZ:
+            ez_map[bond.GetIdx()] = "Z"
 
-    return rs_descriptor, inv_rs_descriptor, ''.join(ez_descriptor)
+    return rs_map, ez_map
+
+
+def get_stereochemistry_descriptor(mol: Chem.Mol) -> Tuple[str, str, str]:
+    """Generate concatenated stereochemistry descriptor strings for a molecule."""
+    rs_map, ez_map = get_indexed_stereochemistry(mol)
+    rs_list = [rs_map[idx] for idx in sorted(rs_map)]
+    # Reflection swaps absolute R/S, not pseudoasymmetric r/s.
+    inv_rs_descriptor = "".join(_REFLECT_CIP.get(code, code) for code in rs_list)
+    rs_descriptor = "".join(rs_list)
+    ez_descriptor = "".join(ez_map[idx] for idx in sorted(ez_map))
+    return rs_descriptor, inv_rs_descriptor, ez_descriptor
+
+
+def check_stereochemistry_match(
+    mol: Chem.Mol,
+    ref_mol: Chem.Mol,
+    *,
+    allow_enantiomer_inversion: bool = True,
+    assign_mol_from_3d: bool = True,
+    assign_ref_from_3d: bool = False,
+) -> Optional[Dict[str, object]]:
+    """Compare generated 3D stereochemistry against only the reference-specified centers/bonds.
+
+    Returns ``None`` if either molecule fails sanitization, otherwise a dict with:
+    ``has_rs``, ``rs_match``, ``rs_matched_centers``, ``rs_total_centers``,
+    ``has_ez``, ``ez_match``, ``ez_matched_bonds``, ``ez_total_bonds``.
+    """
+    mol_eval = prepare_mol_for_conformer_eval(mol, assign_from_3d=assign_mol_from_3d)
+    ref_eval = prepare_mol_for_conformer_eval(ref_mol, assign_from_3d=assign_ref_from_3d)
+    if mol_eval is None or ref_eval is None:
+        return None
+
+    gen_rs, gen_ez = get_indexed_stereochemistry(mol_eval)
+    ref_rs, ref_ez = get_indexed_stereochemistry(ref_eval)
+
+    rs_total = len(ref_rs)
+    if rs_total > 0:
+        exact_hits = sum(1 for idx, code in ref_rs.items() if gen_rs.get(idx) == code)
+        if allow_enantiomer_inversion:
+            inv_hits = sum(
+                1 for idx, code in ref_rs.items() if gen_rs.get(idx) == _REFLECT_CIP.get(code, code)
+            )
+            rs_matched = max(exact_hits, inv_hits)
+        else:
+            rs_matched = exact_hits
+        rs_match = rs_matched == rs_total
+    else:
+        rs_matched = 0
+        rs_match = True
+
+    ez_total = len(ref_ez)
+    if ez_total > 0:
+        ez_matched = sum(1 for idx, code in ref_ez.items() if gen_ez.get(idx) == code)
+        ez_match = ez_matched == ez_total
+    else:
+        ez_matched = 0
+        ez_match = True
+
+    return {
+        "has_rs": rs_total > 0,
+        "rs_match": rs_match,
+        "rs_matched_centers": rs_matched,
+        "rs_total_centers": rs_total,
+        "has_ez": ez_total > 0,
+        "ez_match": ez_match,
+        "ez_matched_bonds": ez_matched,
+        "ez_total_bonds": ez_total,
+    }
 
 
 class StereoMetrics:
-    """Compute 3D stereochemistry metrics (RS Score & EZ Score) for molecules."""
+    """Compute 3D stereochemistry metrics (RS Score & EZ Score) using index-aware matching."""
+
+    def __init__(self, allow_enantiomer_inversion: bool = True):
+        self.allow_enantiomer_inversion = allow_enantiomer_inversion
 
     def __call__(self, molecules: List[Chem.Mol], reference_molecules: List[Chem.Mol]) -> Dict[str, float]:
-        assert len(molecules) == len(reference_molecules), 'Molecule lists must have the same length.'
+        assert len(molecules) == len(reference_molecules), "Molecule lists must have the same length."
 
         correct_rs = 0
         total_rs = 0
@@ -56,24 +130,26 @@ class StereoMetrics:
         total_ez = 0
 
         for mol, ref_mol in zip(molecules, reference_molecules):
-            mol = prepare_mol_for_conformer_eval(mol, assign_from_3d=True)
-            ref_mol = prepare_mol_for_conformer_eval(ref_mol, assign_from_3d=True)
-            if mol is None or ref_mol is None:
+            res = check_stereochemistry_match(
+                mol,
+                ref_mol,
+                allow_enantiomer_inversion=self.allow_enantiomer_inversion,
+                assign_mol_from_3d=True,
+                assign_ref_from_3d=True,
+            )
+            if res is None:
                 continue
 
-            sr, inv_sr, ez = get_stereochemistry_descriptor(mol)
-            ref_sr, _, ref_ez = get_stereochemistry_descriptor(ref_mol)
-
-            if ref_sr:
+            if res["has_rs"]:
                 total_rs += 1
-                if sr == ref_sr or sr == inv_sr:
+                if res["rs_match"]:
                     correct_rs += 1
 
-            if ref_ez:
+            if res["has_ez"]:
                 total_ez += 1
-                if ez == ref_ez:
+                if res["ez_match"]:
                     correct_ez += 1
 
         rs_score = correct_rs / total_rs if total_rs > 0 else 0.0
         ez_score = correct_ez / total_ez if total_ez > 0 else 0.0
-        return {'rs_score': rs_score, 'ez_score': ez_score}
+        return {"rs_score": rs_score, "ez_score": ez_score}

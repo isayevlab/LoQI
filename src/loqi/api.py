@@ -296,9 +296,9 @@ def generate_conformers(
     if fast_sampler is not None:
         effective_steps = loaded.default_steps if steps is None else int(steps)
         edge_budget = (
-            max(1, reference_batch_size * TARGET_MOLECULE_SIZE * TARGET_MOLECULE_SIZE)
+            max(1, int(batch_atoms) * TARGET_MOLECULE_SIZE)
             if batch_atoms is not None
-            else max(DEFAULT_EDGE_BUDGET, reference_batch_size * TARGET_MOLECULE_SIZE * TARGET_MOLECULE_SIZE)
+            else DEFAULT_EDGE_BUDGET
         )
         preserve_stereo = bool(getattr(loaded.model.batch_preprocessor, "preserve_stereo_edges", False))
         unique_graphs = [

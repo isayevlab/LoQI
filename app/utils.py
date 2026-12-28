@@ -28,7 +28,7 @@ from megalodon.inference.validation import SUPPORTED_ELEMENTS, validate_smiles
 from megalodon.metrics.molecule_evaluation_callback import full_atom_encoder
 from megalodon.metrics.aimnet2.check_topology import check_topology
 from megalodon.metrics.preserved_stereo import (
-    get_stereochemistry_descriptor,
+    check_stereochemistry_match,
     prepare_mol_for_conformer_eval,
 )
 
@@ -484,20 +484,20 @@ def check_stereochemistry_preservation(generated_molecules, reference_molecules)
             preserved_stereo.append(False)
             continue
 
-        mol_copy = prepare_mol_for_conformer_eval(mol, assign_from_3d=True)
-        ref_copy = prepare_mol_for_conformer_eval(ref_mol, assign_from_3d=True)
-        if mol_copy is None or ref_copy is None:
+        res = check_stereochemistry_match(
+            mol,
+            ref_mol,
+            allow_enantiomer_inversion=False,
+            assign_mol_from_3d=True,
+            assign_ref_from_3d=ref_mol.GetNumConformers() > 0,
+        )
+        if res is None:
             preserved_stereo.append(False)
             continue
 
-        sr, _, ez = get_stereochemistry_descriptor(mol_copy)
-        ref_sr, _, ref_ez = get_stereochemistry_descriptor(ref_copy)
-
-        if ref_sr or ref_ez:
+        if res["has_rs"] or res["has_ez"]:
             has_stereo = True
-            rs_correct_orig = True if not ref_sr else (sr == ref_sr)
-            ez_correct_orig = True if not ref_ez else (ez == ref_ez)
-            preserved_stereo.append(rs_correct_orig and ez_correct_orig)
+            preserved_stereo.append(bool(res["rs_match"] and res["ez_match"]))
         else:
             preserved_stereo.append(True)
 

@@ -22,6 +22,8 @@ def test_sample_parser_defaults_and_repeatable_smiles():
     assert args.batch_atoms is None
     assert args.add_hs is True
     assert args.c_chirality is False
+    assert args.relax is False
+    assert args.irmsd is False
     assert args.input is None
 
 
