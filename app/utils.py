@@ -12,6 +12,8 @@ from rdkit import Chem
 
 from loqi import featurize
 from loqi.analysis import (
+    _check_lengths,
+    _check_title,
     check_mol_stereochemistry,
     check_mol_topology,
     compute_energy_stats,
@@ -160,7 +162,7 @@ def select_unique_with_irmsd(
         base = Chem.Mol(molecules[0])
         base.RemoveAllConformers()
         for idx, m in enumerate(molecules):
-            conf = Chem.Conformer(m.GetConformer(0))
+            conf = Chem.Conformer(m.GetConformer())
             conf.SetId(idx)
             base.AddConformer(conf, assignId=False)
         _, selected_indices = select_unique_irmsd(base, rthr=float(rthr), energies=energies)
@@ -174,11 +176,17 @@ def select_unique_with_irmsd(
 
 def create_sdf_content(molecules, energies_kcal=None, min_energy=None) -> str:
     """Create SDF content from a list of single-conformer RDKit molecules."""
+    _check_lengths(len(molecules), energies_kcal=energies_kcal)
+    for mol in molecules:
+        if mol.GetNumConformers() != 1:
+            raise ValueError("Each molecule must contain exactly one conformer.")
+        if mol.HasProp("_Name"):
+            _check_title(mol.GetProp("_Name"))
     buf = io.StringIO()
     writer = Chem.SDWriter(buf)
     for i, mol in enumerate(molecules):
         mol_copy = Chem.Mol(mol)
-        if energies_kcal is not None and i < len(energies_kcal) and np.isfinite(energies_kcal[i]):
+        if energies_kcal is not None and np.isfinite(energies_kcal[i]):
             e_val = float(energies_kcal[i])
             mol_copy.SetProp("Energy_kcal_mol", f"{e_val:.4f}")
             if min_energy is not None and np.isfinite(min_energy):
@@ -226,9 +234,7 @@ def get_energy_statistics(energies_kcal, topology_results=None, stereo_results=N
         preserved = [
             int(i)
             for i in finite_indices
-            if i < len(topo_list)
-            and topo_list[i]
-            and (not has_stereo or (i < len(stereo_flags) and stereo_flags[i]))
+            if i < len(topo_list) and topo_list[i] and (not has_stereo or stereo_flags[i] is None or stereo_flags[i])
         ]
         if preserved:
             preserved_min_idx = min(preserved, key=lambda i: float(arr[i]))
@@ -270,27 +276,27 @@ def check_stereochemistry_preservation(generated_molecules, reference_molecules)
     """Check index-aware stereochemistry preservation between generated and reference molecules."""
     if not reference_molecules or len(generated_molecules) != len(reference_molecules):
         return {
-            "stereo_preserved_count": 0,
-            "stereo_preserved_percentage": 0.0,
+            "stereo_preserved_count": None,
+            "stereo_preserved_percentage": None,
+            "stereo_total": 0,
             "has_stereochemistry": False,
             "error": "Reference molecules not available or count mismatch",
         }
-    preserved_stereo: list[bool] = []
-    has_stereo = False
+    preserved_stereo: list[bool | None] = []
     for mol, ref_mol in zip(generated_molecules, reference_molecules, strict=True):
         if mol is None or ref_mol is None:
             preserved_stereo.append(False)
             continue
         has_labels, flags, _ = check_mol_stereochemistry(mol, ref_mol)
-        has_stereo |= has_labels
-        preserved_stereo.append(bool(flags and flags[0]))
+        preserved_stereo.append(bool(flags and flags[0]) if has_labels else None)
 
-    preserved_count = sum(preserved_stereo)
-    total_count = len(preserved_stereo)
+    preserved_count = preserved_stereo.count(True)
+    total_count = sum(flag is not None for flag in preserved_stereo)
     return {
-        "stereo_preserved_count": preserved_count,
-        "stereo_preserved_percentage": (preserved_count / total_count * 100.0) if total_count else 0.0,
-        "has_stereochemistry": has_stereo,
+        "stereo_preserved_count": preserved_count if total_count else None,
+        "stereo_preserved_percentage": (preserved_count / total_count * 100.0) if total_count else None,
+        "stereo_total": total_count,
+        "has_stereochemistry": bool(total_count),
         "stereo_results": {"preserved_stereo": preserved_stereo},
     }
 

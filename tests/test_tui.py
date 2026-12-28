@@ -17,6 +17,7 @@ from app.utils import (
     _clean_spurious_stereo,
     check_stereochemistry_preservation,
     check_topology_preservation,
+    create_sdf_content,
     get_energy_statistics,
 )
 from loqi.analysis import (
@@ -232,6 +233,19 @@ def test_app_utils_bugfixes():
     assert s_res["has_stereochemistry"] is True and s_res["stereo_preserved_count"] == 1
 
 
+def test_legacy_app_export_metadata_and_stereo_applicability():
+    mol = _embed("CCO", n_confs=1)
+    ref = Chem.MolFromSmiles("CCO")
+    result = check_stereochemistry_preservation([mol], [ref])
+    assert result["stereo_preserved_count"] is None and result["stereo_preserved_percentage"] is None
+    assert result["stereo_total"] == 0
+    with pytest.raises(ValueError, match="energies"):
+        create_sdf_content([mol], energies_kcal=[1, 2])
+    mol.SetProp("_Name", "invalid\nname")
+    with pytest.raises(ValueError, match="single-line"):
+        create_sdf_content([mol])
+
+
 def test_seed_everything_none_is_allowed():
     seed_everything(None)
     seed_everything(42, deterministic=False)
@@ -323,3 +337,59 @@ def test_preview_preserves_implicit_h_tetrahedral_center():
     for smiles in ("C[C@H](O)F", "O=C1CCC(=O)N1[C@H]2CCC(=O)NC2=O"):
         mol = Chem.MolFromSmiles(smiles)
         assert Chem.MolToSmiles(_clean_spurious_stereo(mol)) == Chem.MolToSmiles(mol)
+
+
+def test_tui_replay_keeps_invalid_and_records_skip_reasons(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from loqi import tui
+
+    path = tmp_path / "source.json"
+    path.write_text(json.dumps([None, {"name": "dimer", "smiles": "CCO.O", "n_confs": 1}]))
+    cfg = TuiConfig(relax=True)
+    cfg.load_file(path)
+    replay = build_parser().parse_args(shlex.split(cfg.to_cli_command())[1:])
+    assert replay.keep_invalid and replay.stereo_check and replay.topology_check
+    model = SimpleNamespace(name="test", is_flow_model=True, device="cpu")
+    monkeypatch.setattr(tui, "load_model", lambda *a, **kw: model)
+    monkeypatch.setattr(tui, "generate_conformers", lambda *a, **kw: [_embed("CCO.O", 1)])
+    with pytest.warns(UserWarning):
+        res = tui.execute_pipeline(cfg)
+    assert res.total_conformers == 1 and res.relax_stats.n_skipped == 1
+    assert any("row 1" in warning for warning in res.warnings)
+
+
+def test_textual_navigation_and_warnings(monkeypatch):
+    import asyncio
+
+    pytest.importorskip("textual")
+    from textual.app import App
+    from textual.widgets import DataTable, Log, Select
+
+    from loqi import tui
+
+    def sample(cfg, **kwargs):
+        results = []
+        for count, smi in enumerate(["CCO", "CN"], 1):
+            mol = _embed(smi, count)
+            results.append(
+                MoleculeResult(
+                    smi, smi, mol, None, compute_energy_stats(None), [True] * count, False, [True] * count, 0
+                )
+            )
+        return TuiRunResult("fake", "cpu", results, 1, 0, 1, None, ["Skipped bad input"])
+
+    async def exercise(app):
+        async with app.run_test(size=(120, 48)) as pilot:
+            app.action_run_sampling()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.query_one("#confs_table", DataTable).row_count == 1
+            assert any("Skipped bad input" in line for line in app.query_one("#log_panel", Log).lines)
+            app.query_one("#molecule_sel", Select).value = 1
+            await pilot.pause()
+            assert app.query_one("#confs_table", DataTable).row_count == 2
+
+    monkeypatch.setattr(tui, "execute_pipeline", sample)
+    monkeypatch.setattr(App, "run", lambda self: asyncio.run(exercise(self)))
+    assert tui.run_tui(initial_smiles="CCO CN") == 0
