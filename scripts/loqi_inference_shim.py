@@ -44,7 +44,7 @@ from megalodon.models.module import Graph3DInterpolantModel  # noqa: E402
 from utils import generate_conformers_batch  # noqa: E402  app/utils.py
 
 
-def _load_model(ckpt_path: Path, node_dist_path: Path):
+def _load_model(ckpt_path: Path, node_dist_path: Path | None):
     """Load LoQI checkpoint + minimal cfg compatible with generate_conformers_batch.
 
     Overrides ``sampling_params.node_distribution`` to point at a local copy of
@@ -55,7 +55,7 @@ def _load_model(ckpt_path: Path, node_dist_path: Path):
     raw_ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     sp_saved = raw_ckpt["hyper_parameters"]["sampling_params"]
     sp_dict = OmegaConf.to_container(sp_saved, resolve=True) if isinstance(sp_saved, omegaconf.DictConfig) else dict(sp_saved)
-    sp_dict["node_distribution"] = str(node_dist_path)
+    sp_dict["node_distribution"] = str(node_dist_path) if node_dist_path is not None else None
     sp_new = OmegaConf.create(sp_dict)
 
     model = Graph3DInterpolantModel.load_from_checkpoint(
@@ -143,8 +143,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: --ckpt {exc}", file=sys.stderr)
         return 2
     if not args.node_dist.is_file():
-        print(f"ERROR: --node_dist {args.node_dist} not found", file=sys.stderr)
-        return 2
+        print(
+            f"[loqi_shim] note: --node_dist {args.node_dist} not found; proceeding with node_distribution=None",
+            file=sys.stderr,
+        )
+        node_dist_arg = None
+    else:
+        node_dist_arg = args.node_dist
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     records = json.loads(args.input.read_text())
@@ -154,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"[loqi_shim] loading {resolved_ckpt.name} ...", flush=True)
     t0 = time.perf_counter()
-    model, cfg, device = _load_model(resolved_ckpt, args.node_dist)
+    model, cfg, device = _load_model(resolved_ckpt, node_dist_arg)
     print(f"[loqi_shim] loaded in {time.perf_counter() - t0:.1f}s on {device}", flush=True)
 
     # Output sidecar: per-input record, success/fail status + sdf path.

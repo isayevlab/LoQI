@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import inspect
 import random
-from collections.abc import Iterable, Iterator, Sequence
+import warnings
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
@@ -19,6 +20,7 @@ from torch_geometric.loader import DataLoader
 from loqi import featurize
 from loqi.fast_inference import (
     DEFAULT_EDGE_BUDGET,
+    DEFAULT_MAX_CUDA_GRAPHS,
     FastDenseSampler,
     can_use_fast_dense_engine,
     data_to_dense_graph,
@@ -82,8 +84,14 @@ class LoadedModel:
     precision: str = "auto"
     fast: bool = True
     compile_model: bool = False
+    compile_mode: str = "default"
+    compile_dynamic: bool = True
     use_cuda_graphs: bool = False
-    _fast_samplers: dict[tuple[str, bool, bool], FastDenseSampler] = field(default_factory=dict, repr=False)
+    max_cuda_graphs: int = DEFAULT_MAX_CUDA_GRAPHS
+    use_triton: bool = True
+    _fast_samplers: dict[tuple[str, bool, str, bool, bool, int, bool], FastDenseSampler] = field(
+        default_factory=dict, repr=False
+    )
 
     @property
     def default_steps(self) -> int:
@@ -96,20 +104,41 @@ class LoadedModel:
         data = self.config.data
         return int(data.get("inference_batch_size", data.get("batch_size", 32)))
 
+    @property
+    def is_flow_model(self) -> bool:
+        """Return True for continuous flow-matching checkpoints, False for discrete diffusion."""
+        x_interp = self.model.interpolants["x"] if "x" in getattr(self.model, "interpolants", {}) else None
+        if x_interp is not None:
+            return not hasattr(x_interp, "diffusion_type")
+        return str(self.config.interpolant.get("type", "")).lower() != "diffusion"
+
+    def clear_cuda_graphs(self) -> None:
+        """Release cached CUDA graphs on any attached fast samplers."""
+        for sampler in self._fast_samplers.values():
+            sampler.clear_cuda_graphs()
+
     def get_fast_sampler(
         self,
         *,
         precision: str | None = None,
         compile_model: bool | None = None,
+        compile_mode: str | None = None,
+        compile_dynamic: bool | None = None,
         use_cuda_graphs: bool | None = None,
+        max_cuda_graphs: int | None = None,
+        use_triton: bool | None = None,
     ) -> FastDenseSampler | None:
         """Lazily build and cache a FastDenseSampler if the backbone is MegaFNV3Conf."""
         if not can_use_fast_dense_engine(self.model):
             return None
         prec = self.precision if precision is None else precision
         comp = self.compile_model if compile_model is None else bool(compile_model)
+        cmode = self.compile_mode if compile_mode is None else str(compile_mode)
+        cdyn = self.compile_dynamic if compile_dynamic is None else bool(compile_dynamic)
         graphs = self.use_cuda_graphs if use_cuda_graphs is None else bool(use_cuda_graphs)
-        key = (str(prec).lower(), comp, graphs)
+        mgraphs = self.max_cuda_graphs if max_cuda_graphs is None else max(1, int(max_cuda_graphs))
+        triton = self.use_triton if use_triton is None else bool(use_triton)
+        key = (str(prec).lower(), comp, cmode, cdyn, graphs, mgraphs, triton)
         sampler = self._fast_samplers.get(key)
         if sampler is None:
             scale_coords = float(self.config.data.get("scale_coords", 1.0) or 1.0)
@@ -117,7 +146,11 @@ class LoadedModel:
                 self.model,
                 precision=prec,
                 compile_model=comp,
+                compile_mode=cmode,
+                compile_dynamic=cdyn,
                 use_cuda_graphs=graphs,
+                max_cuda_graphs=mgraphs,
+                use_triton=triton,
                 scale_coords=scale_coords,
             )
             self._fast_samplers[key] = sampler
@@ -134,7 +167,11 @@ def load_model(
     precision: str = "auto",
     fast: bool = True,
     compile_model: bool = False,
+    compile_mode: str = "default",
+    compile_dynamic: bool = True,
     use_cuda_graphs: bool = False,
+    max_cuda_graphs: int = DEFAULT_MAX_CUDA_GRAPHS,
+    use_triton: bool = True,
 ) -> LoadedModel:
     """Load a registered model or a local checkpoint for inference.
 
@@ -175,15 +212,24 @@ def load_model(
         precision=precision,
         fast=fast,
         compile_model=compile_model,
+        compile_mode=compile_mode,
+        compile_dynamic=compile_dynamic,
         use_cuda_graphs=use_cuda_graphs,
+        max_cuda_graphs=max_cuda_graphs,
+        use_triton=use_triton,
     )
 
 
-def seed_everything(seed: int) -> None:
-    """Set the Python, NumPy, and PyTorch random seeds."""
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
+def seed_everything(seed: int | None, *, deterministic: bool = False) -> None:
+    """Set the Python, NumPy, and PyTorch random seeds (no-op if ``seed`` is ``None``)."""
+    if seed is not None:
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    if deterministic:
+        torch.use_deterministic_algorithms(True, warn_only=True)
 
 
 def iter_sampled_batches(
@@ -214,26 +260,37 @@ def iter_sampled_batches(
 
 
 def generate_conformers(
-    smiles: str | Iterable[str],
+    smiles: str | Chem.Mol | Iterable[str | Chem.Mol],
     n_conformers: int | Sequence[int] = 10,
     *,
     model: str | Path | LoadedModel = DEFAULT_MODEL,
     device: str | torch.device | None = None,
-    seed: int = 42,
+    config: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+    progress: bool = True,
+    seed: int | None = 42,
+    deterministic: bool = False,
     steps: int | None = None,
     add_hs: bool = True,
     batch_atoms: int | None = None,
     c_chirality: bool = False,
+    use_stereo_bonds: bool = True,
     fast: bool | None = None,
     precision: str | None = None,
     compile_model: bool | None = None,
+    compile_mode: str | None = None,
+    compile_dynamic: bool | None = None,
     use_cuda_graphs: bool | None = None,
+    max_cuda_graphs: int | None = None,
+    use_triton: bool | None = None,
     solver: str = "euler",
+    on_batch: Callable[[int, int, int], None] | None = None,
 ) -> list[Chem.Mol]:
-    """Sample conformers and return one RDKit molecule per input SMILES, in input order.
+    """Sample conformers and return one RDKit molecule per input SMILES/Mol, in input order.
 
-    Supports both single SMILES and arbitrary heterogeneous batches of SMILES with
-    different atom counts. ``n_conformers`` may be an integer or a per-SMILES sequence.
+    Supports both single SMILES (or pre-validated ``Chem.Mol``) and arbitrary heterogeneous
+    batches with different atom counts. ``n_conformers`` may be an integer or a per-item
+    sequence.
 
     Each result contains up to ``n_conformers`` conformers with consecutive IDs.
     Non-finite samples are omitted and counted in the ``loqi_failed`` property.
@@ -242,15 +299,18 @@ def generate_conformers(
     ``c_chirality=True`` restricts R/S conditioning to four-neighbor carbon
     centers for legacy checkpoints; E/Z conditioning and input stereo are unchanged.
 
-    ``model`` accepts a registry name, checkpoint path, or ``LoadedModel``. ``device``
-    applies when loading a model. Reuse a loaded model for repeated calls.
+    ``model`` accepts a registry name, checkpoint path, or ``LoadedModel``. ``device``,
+    ``config``, and ``cache_dir`` apply when loading a model. Reuse a loaded model for
+    repeated calls.
 
     ``fast=True`` (default) uses the dense padded-bucket GPU engine (with BF16 GEMMs
     and fused Triton XEGNNK on Ampere+ GPUs, falling back automatically to FP32/PyTorch
     on CPU). Set ``compile_model=True`` or ``use_cuda_graphs=True`` for peak throughput.
     """
-    smiles_list = [smiles] if isinstance(smiles, str) else list(smiles)
-    if not smiles_list:
+    if solver not in {"euler", "heun"}:
+        raise ValueError(f"Unsupported solver {solver!r}; expected 'euler' or 'heun'.")
+    items = [smiles] if isinstance(smiles, (str, Chem.Mol)) else list(smiles)
+    if not items:
         return []
     if isinstance(n_conformers, int):
         if n_conformers < 1:
@@ -258,32 +318,58 @@ def generate_conformers(
         n_confs_per_mol: int | list[int] = int(n_conformers)
     else:
         n_confs_list = [int(c) for c in n_conformers]
-        if len(n_confs_list) != len(smiles_list):
+        if len(n_confs_list) != len(items):
             raise ValueError("n_conformers sequence length must match the number of input SMILES.")
         if any(c < 1 for c in n_confs_list):
             raise ValueError("All entries in n_conformers must be at least 1.")
         n_confs_per_mol = n_confs_list
 
-    seed_everything(seed)
+    seed_everything(seed, deterministic=deterministic)
 
-    # Featurize each unique molecule once (also preserves mols_to_data_list call contract).
     with featurize.legacy_stereo_perception():
-        mols = [featurize.prepare_molecule(smi, add_hs=add_hs)[0] for smi in smiles_list]
+        mols: list[Chem.Mol] = []
+        for item in items:
+            if isinstance(item, Chem.Mol):
+                mols.append(Chem.Mol(item))
+            else:
+                mols.append(featurize.prepare_molecule(item, add_hs=add_hs)[0])
         unique_data_list = featurize.mols_to_data_list(
-            mols, 1, use_3d_input=False, use_stereo_bonds=True, c_chirality=c_chirality
+            mols, 1, use_3d_input=False, use_stereo_bonds=use_stereo_bonds, c_chirality=c_chirality
         )
 
-    loaded = model if isinstance(model, LoadedModel) else load_model(model, device=device)
+    loaded = (
+        model
+        if isinstance(model, LoadedModel)
+        else load_model(
+            model,
+            device=device,
+            config=config,
+            cache_dir=cache_dir,
+            progress=progress,
+        )
+    )
     use_fast = loaded.fast if fast is None else bool(fast)
     fast_sampler = (
         loaded.get_fast_sampler(
             precision=precision,
             compile_model=compile_model,
+            compile_mode=compile_mode,
+            compile_dynamic=compile_dynamic,
             use_cuda_graphs=use_cuda_graphs,
+            max_cuda_graphs=max_cuda_graphs,
+            use_triton=use_triton,
         )
         if use_fast
         else None
     )
+
+    if solver == "heun" and (fast_sampler is None or not loaded.is_flow_model):
+        warnings.warn(
+            "solver='heun' is only used by the fast engine with flow-matching checkpoints; "
+            "falling back to standard stepping.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     if batch_atoms is None:
         reference_batch_size = loaded.default_batch_size
@@ -316,6 +402,7 @@ def generate_conformers(
             timesteps=effective_steps,
             edge_budget=edge_budget,
             solver=solver,
+            on_batch=on_batch,
         )
         for mol_idx, coords_list in grouped.items():
             for coords in coords_list:
@@ -325,17 +412,30 @@ def generate_conformers(
                     n_failed[mol_idx] += 1
     else:
         # Legacy PyG DataLoader fallback (e.g., fast=False or non-MegaFNV3Conf backbone).
+        if not loaded.is_flow_model and steps is not None and int(steps) != loaded.default_steps:
+            raise ValueError(
+                f"Discrete diffusion checkpoints require steps={loaded.default_steps} (got {steps}); "
+                "use a flow-matching model such as 'loqi_flow_v1.1.0' for variable step counts."
+            )
         if isinstance(n_confs_per_mol, int):
             with featurize.legacy_stereo_perception():
                 data_list = featurize.mols_to_data_list(
-                    mols, n_confs_per_mol, use_3d_input=False, use_stereo_bonds=True, c_chirality=c_chirality
+                    mols,
+                    n_confs_per_mol,
+                    use_3d_input=False,
+                    use_stereo_bonds=use_stereo_bonds,
+                    c_chirality=c_chirality,
                 )
         else:
             data_list = []
             with featurize.legacy_stereo_perception():
                 for mol_idx, (mol, count) in enumerate(zip(mols, n_confs_per_mol, strict=True)):
                     sub = featurize.mols_to_data_list(
-                        [mol], count, use_3d_input=False, use_stereo_bonds=True, c_chirality=c_chirality
+                        [mol],
+                        count,
+                        use_3d_input=False,
+                        use_stereo_bonds=use_stereo_bonds,
+                        c_chirality=c_chirality,
                     )
                     for item in sub:
                         item.mol_idx = mol_idx
@@ -347,12 +447,15 @@ def generate_conformers(
             shuffle=False,
             target_molecule_size=TARGET_MOLECULE_SIZE,
         )
-        for batch, coords_list in iter_sampled_batches(loaded, loader, steps=steps):
+        total_batches = len(loader)
+        for batch_idx, (batch, coords_list) in enumerate(iter_sampled_batches(loaded, loader, steps=steps), start=1):
             for mol_idx, coords in zip(batch.mol_idx.tolist(), coords_list, strict=True):
                 if np.isfinite(coords).all():
                     coords_per_mol[mol_idx].append(coords)
                 else:
                     n_failed[mol_idx] += 1
+            if on_batch is not None:
+                on_batch(batch_idx, total_batches, len(coords_list))
 
     results = []
     for mol, coords, failed in zip(mols, coords_per_mol, n_failed, strict=True):

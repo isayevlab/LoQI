@@ -91,8 +91,8 @@ We then developed **LoQI** (Low-energy QM Informed conformer generative model), 
     molecules or many conformers and was not systematically studied by the authors
 
 OOM mitigation for larger molecules:
-- reduce inference batch size (`--batch_size` in sampling, or `data.inference_batch_size` in config)
-- if using evaluation/optimization, also reduce optimization batch size (`evaluation.energy_metrics_args.batchsize`)
+- reduce inference batch size (`--batch-atoms` in `loqi sample`, or `data.inference_batch_size` in config)
+- if using AIMNet2 relaxation, also reduce relaxation batch size (`--relax-batch-size`, or `evaluation.energy_metrics_args.batchsize`)
 
 ### Installation
 
@@ -108,7 +108,8 @@ extensions are not required for the released LoQI models.
 
 For development, clone the repository and run `pip install -e ".[dev]"`.
 Optional extras are `train` for training and preprocessing, `aimnet` for the
-AIMNet2 package, and `dev` for tests and linting.
+AIMNet2 package, `postprocess` for `irmsd` deduplication, `tui` for the full-screen
+Textual TUI, `app` for the Streamlit web UI, and `dev` for tests and linting.
 
 ### Quick start
 
@@ -147,16 +148,24 @@ keep `steps=25` for the legacy `loqi` diffusion checkpoint). Lower `batch_atoms`
 use; the fast GPU engine defaults to an L2-friendly budget of 3750 atoms at reference size 50.
 
 ```bash
-loqi download
-loqi sample --smiles "CCO" --n-confs 10 --output confs.sdf
-loqi sample --input molecules.smi --device cuda --compile --relax --output confs.sdf
+loqi info                                  # Check GPU/CUDA/BF16/Triton, RDKit, AIMNet2 & cache
+loqi models --verify                       # List registered checkpoints & cache status
+loqi download                              # Download default loqi_flow_v1.1.0 checkpoint
+loqi sample "CCO" -n 10 -o confs.sdf       # Positional SMILES or --smiles / --input
+loqi sample -i molecules.smi --device cuda --compile --relax --irmsd -o confs.sdf
+loqi relax -i raw.sdf --fmax 0.05 --energy-window 10.0 -o relaxed.sdf
+loqi check -i confs.sdf                    # 3D topology & index-aware stereo report
+loqi tui                                   # Interactive terminal UI (Textual or built-in Rich workbench)
 ```
 
-The CLI skips invalid SMILES and writes one SDF record per conformer, with
-`loqi_model`, `loqi_conformer_id`, and (with `--relax`) `Energy_kcal_mol` properties.
-Use `--model`, `--steps`, `--batch-atoms`, `--c-chirality`, `--precision {auto,bf16,fp32}`,
-`--compile`, `--cuda-graphs`, `--solver {euler,heun}`, `--relax`, `--irmsd`, or `--no-add-hs`
-to adjust sampling.
+`loqi sample` supports positional SMILES, `--smiles`, stdin (`-i -`), and `.smi`/`.sdf`/`.csv`/`.tsv`/`.json`
+inputs (preserving molecule names), and writes `.sdf`, `.sdf.gz`, `.xyz`, `.pdb`, stdout (`-o -`), or
+per-molecule files (`--output-dir`). SDF records include `loqi_model`, `loqi_conformer_id`, `loqi_smiles`,
+`loqi_failed`, and (with `--relax`) `Energy_kcal_mol`, `Relative_Energy_kcal_mol`, and `Is_Lowest_Energy`.
+Use `--model`, `--steps`, `--solver {euler,heun}`, `--batch-atoms`, `--c-chirality`,
+`--precision {auto,bf16,fp32}`, `--compile`, `--cuda-graphs`, `--no-fast`, `--relax`,
+`--relax-batch-size`, `--irmsd`, `--energy-window`, `--top-k`, `--stereo-check`, `--topology-check`,
+`--summary-json`, or `--no-add-hs` to customize runs.
 
 #### Stereochemistry
 

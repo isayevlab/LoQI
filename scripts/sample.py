@@ -56,8 +56,12 @@ def parse_args():
                        help="Save complete results as pickle file")
     
     # Model settings
-    parser.add_argument("--device", type=str, default="cuda",
-                       help="Device to use (default: cuda)")
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="cuda" if torch.cuda.is_available() else "cpu",
+        help="Device to use (default: cuda if available, else cpu)",
+    )
     parser.add_argument("--statistics_split", type=str, default="train",
                        help="Split to use for statistics (default: train)")
     

@@ -1,70 +1,68 @@
-import os
-import sys
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Dict, List, Optional
+"""Modernized LoQI Streamlit Web Application powered by ``loqi`` v1.1.0 FastDenseSampler."""
 
-import numpy as np
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+from typing import Any
+
 import pandas as pd
 import py3Dmol
 import streamlit as st
 import streamlit.components.v1 as components
-import torch
-from omegaconf import OmegaConf
 from rdkit import Chem
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.append(str(ROOT / "src"))
-
-from megalodon.data.batch_preprocessor import BatchPreProcessor
-from megalodon.metrics.molecule_metrics_aimnet2 import MoleculeAIMNet2Metrics
-from megalodon.models.module import Graph3DInterpolantModel
-
-from utils import (
-    check_stereochemistry_preservation,
-    check_topology_preservation,
-    create_sdf_content,
-    generate_conformers_batch,
-    get_energy_statistics,
+from app.utils import (
     render_molecule_svg,
     safe_filename_from_smiles,
-    select_unique_with_irmsd,
-    set_cfg_timesteps,
 )
-
-Chem.SetUseLegacyStereoPerception(True)
+from loqi.analysis import (
+    check_mol_stereochemistry,
+    check_mol_topology,
+    compute_energy_stats,
+    mol_to_sdf_string,
+    summarize_smiles,
+)
+from loqi.api import LoadedModel, generate_conformers, load_model
+from loqi.featurize import legacy_stereo_perception, prepare_molecule
+from loqi.postprocess import (
+    RelaxationStats,
+    relax_conformers,
+    select_unique_irmsd,
+    sort_conformers_by_energy,
+)
 
 POSTPROCESS_NONE = "none"
 POSTPROCESS_OPT = "optimization"
-POSTPROCESS_OPT_IRMSD = "optimization + irmsd unique set selection"
+POSTPROCESS_IRMSD = "irmsd only"
+POSTPROCESS_OPT_IRMSD = "optimization + irmsd"
 
-EV_TO_KCAL_PER_MOL = 23.060547830619026
-MODEL_OPTIONS = [
-    "Flow Matching v1.1.0",
-    "Diffusion",
-    "Flow Matching",
-]
+MODEL_MAP = {
+    "Flow Matching v1.1.0 (default)": "loqi_flow_v1.1.0",
+    "Flow Matching (v1.0 legacy)": "loqi_flow",
+    "Diffusion (v1.0 legacy)": "loqi",
+}
+MODEL_OPTIONS = list(MODEL_MAP.keys())
 
 
 @dataclass
 class SidebarConfig:
-    model_type: str
+    model_label: str
+    registry_name: str
     postprocess_mode: str
     n_steps: int
+    solver: str
+    c_chirality: bool
+    seed: int
+    fast: bool
+    precision: str
+    compile_model: bool
+    use_cuda_graphs: bool
+    batch_atoms: int | None
     opt_fmax: float
     opt_max_nstep: int
     irmsd_rthr: float
-    c_chirality: bool = False
-
-
-@dataclass
-class OptimizationResult:
-    success: bool
-    molecules: Optional[List[Chem.Mol]] = None
-    energies_kcal: Optional[np.ndarray] = None
-    metrics: Optional[Dict[str, Any]] = None
-    warning: Optional[str] = None
-    raw_error: Optional[str] = None
 
 
 def is_optimization_enabled(postprocess_mode: str) -> bool:
@@ -72,105 +70,43 @@ def is_optimization_enabled(postprocess_mode: str) -> bool:
 
 
 def is_irmsd_enabled(postprocess_mode: str) -> bool:
-    return postprocess_mode == POSTPROCESS_OPT_IRMSD
-
-
-def clone_cfg(cfg):
-    """Clone config to avoid mutating cached shared objects across Streamlit sessions."""
-    return OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+    return postprocess_mode in {POSTPROCESS_IRMSD, POSTPROCESS_OPT_IRMSD}
 
 
 @st.cache_resource
-def load_model(selected_model_type, config_only=False):
-    """Load model and config for selected model type, auto-downloading via loqi.registry if needed."""
-    model_map = {
-        "Flow Matching v1.1.0": ("loqi_flow_v1.1.0", "loqi_flow.yaml", ROOT / "data/loqi_flow_v1.1.0.ckpt"),
-        "Flow Matching": ("loqi_flow", "loqi_flow.yaml", ROOT / "data/loqi_flow.ckpt"),
-        "Diffusion": ("loqi", "loqi.yaml", ROOT / "data/loqi.ckpt"),
-    }
-    registry_name, bundled_cfg, local_ckpt = model_map.get(
-        selected_model_type, model_map["Diffusion"]
+def get_loaded_model(
+    registry_name: str,
+    *,
+    precision: str,
+    fast: bool,
+    compile_model: bool,
+    use_cuda_graphs: bool,
+) -> LoadedModel:
+    """Load and cache a LoQI model using the standard verified registry API."""
+    return load_model(
+        registry_name,
+        precision=precision,
+        fast=fast,
+        compile_model=compile_model,
+        use_cuda_graphs=use_cuda_graphs,
+        progress=False,
     )
-    from loqi.api import load_config
-    from loqi.registry import checkpoint_path
-
-    cfg = load_config(bundled_cfg)
-    if cfg.evaluation.energy_metrics_args is None:
-        cfg.evaluation.energy_metrics_args = OmegaConf.create({})
-    cfg.evaluation.energy_metrics_args.model_path = str(
-        ROOT / "src/megalodon/metrics/aimnet2/cpcm_model/wb97m_cpcms_v2_0.jpt"
-    )
-    if config_only:
-        return None, cfg
-
-    ckpt_path = local_ckpt if local_ckpt.is_file() else checkpoint_path(registry_name)
-    batch_preprocessor = BatchPreProcessor(cfg.data.aug_rotations, cfg.data.scale_coords)
-    model = Graph3DInterpolantModel.load_from_checkpoint(
-        str(ckpt_path),
-        loss_params=cfg.loss,
-        interpolant_params=cfg.interpolant,
-        sampling_params=cfg.sample,
-        batch_preprocessor=batch_preprocessor,
-        weights_only=False,
-    )
-    model.batch_preprocessor = batch_preprocessor
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    return model.to(device).eval(), cfg
-
-
-@st.cache_resource
-def _load_aimnet_metrics(aimnet_path: str, batchsize: int, device: str):
-    """Cache the TorchScript AIMNet2 model across Streamlit runs."""
-    return MoleculeAIMNet2Metrics(
-        model_path=aimnet_path,
-        batchsize=batchsize,
-        opt_metrics=True,
-        opt_params={},
-        device=device,
-    )
-
-
-def evaluate_energies(molecules, cfg, fmax, max_nstep) -> OptimizationResult:
-    """Evaluate energies with AIMNet2 optimization."""
-    aimnet_path = cfg.evaluation.energy_metrics_args.model_path
-    if not os.path.exists(str(aimnet_path)):
-        msg = "AIMNet2 model not found"
-        return OptimizationResult(success=False, warning=msg, raw_error=msg)
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    aimnet_batchsize = int(getattr(cfg.evaluation.energy_metrics_args, "batchsize", 100))
-    energy_metrics = _load_aimnet_metrics(str(aimnet_path), aimnet_batchsize, device)
-    energy_metrics.opt_params = {"fmax": float(fmax), "max_nstep": int(max_nstep)}
-
-    try:
-        metrics, _, opt_mols, opt_energies = energy_metrics(
-            molecules, reference_molecules=None, return_molecules=True
-        )
-        energies_kcal = opt_energies.cpu().numpy() * EV_TO_KCAL_PER_MOL
-        return OptimizationResult(
-            success=True,
-            molecules=opt_mols,
-            energies_kcal=energies_kcal,
-            metrics=metrics,
-        )
-    except Exception as exc:
-        raw = str(exc)
-        if isinstance(exc, UnboundLocalError) and "converged" in raw:
-            msg = (
-                "Optimization failed in the AIMNet2 optimizer backend (internal convergence-state bug). "
-                "This is usually a downstream symptom after optimization did not finish cleanly for one or more "
-                "conformers."
-            )
-        else:
-            msg = "Optimization failed. Continuing without optimization."
-        return OptimizationResult(success=False, warning=msg, raw_error=raw)
 
 
 def render_2d_preview(smiles: str) -> None:
     st.header("Molecule Visualization")
     if not smiles:
         return
-
+    summary = summarize_smiles(smiles)
+    if summary.valid:
+        st.caption(
+            f"Formula: **{summary.formula}** · Heavy: **{summary.n_heavy}** · "
+            f"Total (+H): **{summary.n_atoms_with_h}** · Charge: **{summary.formal_charge:+d}** · "
+            f"R/S: **{summary.n_rs_specified}** · E/Z: **{summary.n_ez_specified}** · "
+            f"RotBonds: **{summary.n_rotatable_bonds}**"
+        )
+        if summary.warning:
+            st.warning(summary.warning)
     try:
         svg = render_molecule_svg(smiles)
         if svg:
@@ -188,371 +124,389 @@ def render_2d_preview(smiles: str) -> None:
         st.error(f"Error drawing 2D structure: {exc}")
 
 
-def render_3d_molecule(molecule: Chem.Mol, title: str) -> None:
+def render_3d_molecule(mol: Chem.Mol, conf_id: int, title: str) -> None:
     st.subheader(title)
-    mol_block = Chem.MolToMolBlock(molecule)
-    viewer = py3Dmol.view(width=600, height=400)
+    mol_block = Chem.MolToMolBlock(mol, confId=conf_id)
+    viewer = py3Dmol.view(width=640, height=420)
     viewer.addModel(mol_block, "mol")
     viewer.setStyle({"stick": {"radius": 0.15}, "sphere": {"scale": 0.25}})
     viewer.setBackgroundColor("white")
     viewer.zoomTo()
-    components.html(viewer._make_html(), height=400, width=600, scrolling=False)
+    components.html(viewer._make_html(), height=420, width=640, scrolling=False)
 
 
 def build_sidebar_config() -> SidebarConfig:
     st.sidebar.header("Configuration")
-    if "selected_model_type" not in st.session_state:
-        st.session_state.selected_model_type = MODEL_OPTIONS[0]
-    if "postprocess_mode" not in st.session_state:
-        st.session_state.postprocess_mode = POSTPROCESS_OPT
+    model_label = st.sidebar.selectbox("Model", MODEL_OPTIONS, index=0)
+    registry_name = MODEL_MAP[model_label]
+    is_flow = registry_name != "loqi"
 
-    def _sync_postprocess_default() -> None:
-        if st.session_state.postprocess_mode == POSTPROCESS_NONE:
-            st.session_state.postprocess_mode = POSTPROCESS_OPT
-
-    model_type = st.sidebar.selectbox(
-        "Model",
-        MODEL_OPTIONS,
-        key="selected_model_type",
-        on_change=_sync_postprocess_default,
-    )
     c_chirality = st.sidebar.checkbox(
-        'c_chirality (carbon-only R/S conditioning)', value=False,
-        help='Enable for legacy checkpoints. Only four-neighbor carbon centers get R/S edges; E/Z is unchanged.',
+        "c_chirality (carbon-only R/S conditioning)",
+        value=(registry_name in {"loqi", "loqi_flow"}),
+        help="Recommended for legacy v1.0 checkpoints; disable for v1.1.0 full tetrahedral stereo.",
     )
-    postprocess_mode = st.sidebar.selectbox(
-        "Postprocessing",
-        [POSTPROCESS_NONE, POSTPROCESS_OPT, POSTPROCESS_OPT_IRMSD],
-        key="postprocess_mode",
-    )
-
-    if model_type in {"Flow Matching v1.1.0", "Flow Matching"}:
+    if is_flow:
+        solver = st.sidebar.selectbox(
+            "ODE Solver",
+            ["euler", "heun"],
+            index=0,
+            help="Use 'heun' with 8 steps or 'euler' with 15 steps for fast macrocycle generation.",
+        )
         n_steps = st.sidebar.slider("Sampling Steps", min_value=1, max_value=100, value=25)
     else:
+        solver = "euler"
         n_steps = 25
-        st.sidebar.text_input("Sampling Steps (Diffusion)", value=str(n_steps), disabled=True)
+        st.sidebar.slider("Sampling Steps (Fixed)", min_value=1, max_value=100, value=25, disabled=True)
 
+    seed = int(st.sidebar.number_input("Random Seed", min_value=0, max_value=2**31 - 1, value=42, step=1))
+
+    postprocess_mode = st.sidebar.selectbox(
+        "Postprocessing",
+        [POSTPROCESS_OPT, POSTPROCESS_OPT_IRMSD, POSTPROCESS_IRMSD, POSTPROCESS_NONE],
+        index=0,
+    )
+
+    opt_fmax = 0.05
+    opt_max_nstep = 250
     if is_optimization_enabled(postprocess_mode):
-        st.sidebar.subheader("Optimization Parameters")
-        opt_fmax = st.sidebar.number_input("fmax", min_value=1e-5, max_value=1e-1, value=2e-3, format="%.5f")
-        opt_max_nstep = st.sidebar.number_input("max_nstep", min_value=100, max_value=20000, value=3000, step=100)
-    else:
-        opt_fmax = 2e-3
-        opt_max_nstep = 3000
+        tight_qm = st.sidebar.checkbox(
+            "Tight QM relaxation (fmax=0.002, 3000 steps)",
+            value=False,
+            help="Default (0.05 eV/A, 250 steps) is fast for interactive screening.",
+        )
+        default_fmax = 0.002 if tight_qm else 0.05
+        default_steps = 3000 if tight_qm else 250
+        opt_fmax = float(
+            st.sidebar.number_input(
+                "AIMNet2 fmax (eV/A)",
+                min_value=1e-4,
+                max_value=1.0,
+                value=default_fmax,
+                format="%.4f",
+            )
+        )
+        opt_max_nstep = int(
+            st.sidebar.number_input("AIMNet2 Max Steps", min_value=10, max_value=10000, value=default_steps, step=50)
+        )
 
+    irmsd_rthr = 0.125
     if is_irmsd_enabled(postprocess_mode):
-        st.sidebar.subheader("iRMSD Parameters")
-        irmsd_rthr = st.sidebar.number_input("rthr (A)", min_value=0.01, max_value=2.0, value=0.125, format="%.3f")
-    else:
-        irmsd_rthr = 0.125
+        irmsd_rthr = float(
+            st.sidebar.number_input(
+                "iRMSD Threshold (A)",
+                min_value=0.01,
+                max_value=5.0,
+                value=0.125,
+                step=0.025,
+                format="%.3f",
+            )
+        )
+
+    with st.sidebar.expander("GPU Engine & Performance"):
+        fast = st.checkbox("Fast dense GPU engine", value=True)
+        precision = st.selectbox("Precision", ["auto", "bf16", "fp32"], index=0)
+        use_cuda_graphs = st.checkbox("CUDA Graphs (low-latency GPU)", value=False)
+        compile_model = st.checkbox("torch.compile (peak throughput)", value=False)
+        batch_atoms_raw = int(st.number_input("Batch atoms (0 = auto 3750)", min_value=0, max_value=50000, value=0))
+        batch_atoms = None if batch_atoms_raw == 0 else batch_atoms_raw
 
     if st.sidebar.button("Clear Model Cache"):
         st.cache_resource.clear()
-        st.sidebar.success("Cache cleared. The model will reload on next generation.")
+        st.sidebar.success("Model cache cleared.")
 
     return SidebarConfig(
-        model_type=model_type,
+        model_label=model_label,
+        registry_name=registry_name,
         postprocess_mode=postprocess_mode,
-        n_steps=int(n_steps),
-        opt_fmax=float(opt_fmax),
-        opt_max_nstep=int(opt_max_nstep),
-        irmsd_rthr=float(irmsd_rthr),
-        c_chirality=bool(c_chirality),
+        n_steps=n_steps,
+        solver=solver,
+        c_chirality=c_chirality,
+        seed=seed,
+        fast=fast,
+        precision=precision,
+        compile_model=compile_model,
+        use_cuda_graphs=use_cuda_graphs,
+        batch_atoms=batch_atoms,
+        opt_fmax=opt_fmax,
+        opt_max_nstep=opt_max_nstep,
+        irmsd_rthr=irmsd_rthr,
     )
 
 
-def build_conformer_rows(working_mols, energy_stats, energies_kcal, topology_results_display, stereo_results_display, display_idx):
-    rows = []
-    for i in range(len(working_mols)):
-        rel_energy = "N/A"
-        if energy_stats is not None:
-            rel_energy = f"{energies_kcal[i] - energy_stats['min_energy']:.2f}"
+def render_generation_results(results: dict[str, Any]) -> None:
+    mol_entries: list[dict[str, Any]] = results["molecules"]
+    if not mol_entries:
+        st.warning("No conformers available to display.")
+        return
 
-        topology_ok = (
-            i < len(topology_results_display.get("topology_results", []))
-            and topology_results_display["topology_results"][i]
-        )
-        stereo_ok = True
-        if stereo_results_display.get("has_stereochemistry", False):
-            preserved = stereo_results_display.get("stereo_results", {}).get("preserved_stereo", [])
-            stereo_ok = i < len(preserved) and preserved[i]
-
-        rows.append(
-            {
-                "Conformer": i + 1,
-                "Relative Energy (kcal/mol)": rel_energy,
-                "Topology OK": "✓" if topology_ok else "✗",
-                "Stereochemistry OK": "✓" if stereo_ok else "✗"
-                if stereo_results_display.get("has_stereochemistry", False)
-                else "N/A",
-                "Is Displayed": i == display_idx,
-                "Is Best of Generated": energy_stats is not None and i == energy_stats["min_idx"],
-            }
-        )
-
-    return rows
-
-
-def render_generation_results(result_data, smiles: str) -> None:
-    generated_mols = result_data["generated_mols"]
-    working_mols = result_data["working_mols"]
-    working_refs = result_data["working_refs"]
-    metrics_mols = result_data["metrics_mols"]
-    metrics_refs = result_data["metrics_refs"]
-    energies_kcal = result_data["energies_kcal"]
-    optimization_metrics = result_data["optimization_metrics"]
-    topology_results_metrics = result_data["topology_results_metrics"]
-    stereo_results_metrics = result_data["stereo_results_metrics"]
-    topology_results_display = result_data["topology_results_display"]
-    stereo_results_display = result_data["stereo_results_display"]
-    energy_stats = result_data["energy_stats"]
-    gen_time_per_structure_s = result_data["gen_time_per_structure_s"]
-
-    st.success(f"Generated {len(generated_mols)} conformers successfully.")
-    st.metric("Generation Time / Structure", f"{gen_time_per_structure_s:.4f} s")
-
-    if energy_stats is not None:
-        if energy_stats["has_preserved_conformers"]:
-            recommended_display_idx = energy_stats["preserved_min_idx"]
-        else:
-            recommended_display_idx = energy_stats["min_idx"]
+    if len(mol_entries) > 1:
+        mol_labels = [f"{i + 1}. {e['name']} ({e['mol'].GetNumConformers()} confs)" for i, e in enumerate(mol_entries)]
+        sel_idx = st.selectbox("Select Molecule", range(len(mol_entries)), format_func=lambda i: mol_labels[i])
     else:
-        recommended_display_idx = 0
+        sel_idx = 0
 
-    slider_key = "displayed_conformer"
-    if (
-        slider_key not in st.session_state
-        or st.session_state[slider_key] < 1
-        or st.session_state[slider_key] > len(working_mols)
-    ):
-        st.session_state[slider_key] = recommended_display_idx + 1
+    entry = mol_entries[sel_idx]
+    mol: Chem.Mol = entry["mol"]
+    n_confs = mol.GetNumConformers()
+    if n_confs == 0:
+        st.warning(f"No valid conformers for {entry['name']}.")
+        return
 
-    selected_conformer = st.slider(
-        "Displayed Conformer",
-        min_value=1,
-        max_value=len(working_mols),
-        key=slider_key,
-        help="Scroll through all generated conformers. Starts on the recommended best conformer.",
-    )
-    display_idx = selected_conformer - 1
-    if energy_stats is not None:
-        if display_idx == energy_stats["min_idx"]:
-            display_type = "Best of Generated (Overall)"
-        elif energy_stats["has_preserved_conformers"] and display_idx == energy_stats["preserved_min_idx"]:
-            display_type = "Lowest Energy Preserved"
-        else:
-            display_type = f"Conformer {selected_conformer}"
+    energies: list[float] | None = entry["energies"]
+    estats = entry["energy_stats"]
+    topo_ok: list[bool] = entry["topology_ok"]
+    has_stereo: bool = entry["has_stereo"]
+    stereo_ok: list[bool] = entry["stereo_ok"]
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Conformers", str(n_confs))
+    col2.metric("Gen Throughput", f"{results['throughput']:.1f} conf/s")
+    topo_pct = 100.0 * sum(topo_ok) / max(len(topo_ok), 1)
+    col3.metric("Topology Preserved", f"{topo_pct:.1f}%")
+    if has_stereo:
+        stereo_pct = 100.0 * sum(stereo_ok) / max(len(stereo_ok), 1)
+        col4.metric("Stereo Preserved", f"{stereo_pct:.1f}%")
     else:
-        display_type = f"Conformer {selected_conformer}"
+        col4.metric("Stereo Preserved", "N/A")
 
-    display_mol = working_mols[display_idx]
+    rstats: RelaxationStats | None = results.get("relax_stats")
+    if rstats is not None:
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Relax Time", f"{results['relax_time_s']:.2f} s")
+        if math.isfinite(rstats.avg_energy_drop_kcal):
+            m2.metric("Avg Energy Drop", f"{rstats.avg_energy_drop_kcal:.2f} kcal/mol")
+        if math.isfinite(rstats.converged_fraction):
+            m3.metric("AIMNet2 Converged", f"{100.0 * rstats.converged_fraction:.1f}%")
 
-    vis_col, stats_col = st.columns([2, 1])
-    with vis_col:
-        render_3d_molecule(display_mol, display_type)
-        if energy_stats is not None:
-            st.caption(f"Recommended starting conformer: {recommended_display_idx + 1}.")
+    default_conf = (estats.best_idx + 1) if estats.best_idx is not None else 1
+    default_conf = max(1, min(default_conf, n_confs))
+    if n_confs > 1:
+        conf_num = st.slider("Select Conformer", min_value=1, max_value=n_confs, value=default_conf)
+    else:
+        conf_num = 1
+    conf_idx = conf_num - 1
 
-    with stats_col:
-        st.subheader("Analysis")
-        if energy_stats is not None:
-            st.metric("Highest Relative Energy", f"{energy_stats['max_relative_energy']:.2f} kcal/mol")
-            st.metric("Average Relative Energy", f"{energy_stats['mean_relative_energy']:.2f} kcal/mol")
-        else:
-            st.metric("Energies", "Not computed")
+    left_v, right_v = st.columns([3, 2])
+    with left_v:
+        title = f"{entry['name']} — Conformer {conf_num}/{n_confs}"
+        if energies is not None and conf_idx < len(energies) and math.isfinite(energies[conf_idx]):
+            rel_e = estats.relative_energies[conf_idx]
+            title += f" (ΔE = {rel_e:.2f} kcal/mol)"
+        render_3d_molecule(mol, conf_id=conf_idx, title=title)
 
-        if isinstance(optimization_metrics, dict):
-            if "opt_total_time" in optimization_metrics:
-                avg_opt_time = float(optimization_metrics["opt_total_time"]) / max(len(generated_mols), 1)
-                st.metric("Avg Optimization Time / Structure", f"{avg_opt_time:.4f} s")
-            if "opt_avg_energy_drop" in optimization_metrics:
-                st.metric("Avg Energy Drop", f"{optimization_metrics['opt_avg_energy_drop']:.2f} kcal/mol")
-            if "opt_converged" in optimization_metrics:
-                st.metric("Optimization Success", f"{optimization_metrics['opt_converged'] * 100:.1f}%")
-
-        st.metric("Topology Preserved", f"{topology_results_metrics['topology_preserved_percentage']:.1f}%")
-        if stereo_results_metrics["has_stereochemistry"]:
-            st.metric("Stereochemistry Preserved", f"{stereo_results_metrics['stereo_preserved_percentage']:.1f}%")
-        else:
-            st.metric("Stereochemistry", "No R/S or E/Z centers")
-
-    st.subheader("All Conformers")
-    rows = build_conformer_rows(
-        working_mols,
-        energy_stats,
-        energies_kcal,
-        topology_results_display,
-        stereo_results_display,
-        display_idx,
-    )
-    st.dataframe(pd.DataFrame(rows), use_container_width=True)
-
-    st.subheader("Download Results")
-    sdf_content = create_sdf_content(
-        working_mols,
-        energies_kcal,
-        energy_stats["min_energy"] if energy_stats is not None else None,
-    )
-    st.download_button(
-        label="📥 Download All Conformers (SDF)",
-        data=sdf_content,
-        file_name=safe_filename_from_smiles(smiles, "_conformers.sdf"),
-        mime="chemical/x-mdl-sdfile",
-    )
-
-    single_energy = [energies_kcal[display_idx]] if energies_kcal is not None else None
-    displayed_sdf_content = create_sdf_content(
-        [display_mol],
-        single_energy,
-        energy_stats["min_energy"] if energy_stats is not None else None,
-    )
-    is_best_preserved = (
-        energy_stats is not None
-        and energy_stats["has_preserved_conformers"]
-        and display_idx == energy_stats["preserved_min_idx"]
-    )
-    suffix = "_best_preserved.sdf" if is_best_preserved else f"_conformer_{display_idx + 1}.sdf"
-    label = (
-        "📥 Download Best Preserved Conformer (SDF)"
-        if is_best_preserved
-        else f"📥 Download Displayed Conformer #{display_idx + 1} (SDF)"
-    )
-    st.download_button(
-        label=label,
-        data=displayed_sdf_content,
-        file_name=safe_filename_from_smiles(smiles, suffix),
-        mime="chemical/x-mdl-sdfile",
-    )
-
-
-st.set_page_config(page_title="LoQI Conformer Generator", page_icon="🧬", layout="wide")
-st.title("🧬 LoQI: Low-Energy QM Informed Conformer Generator")
-st.markdown("Generate and visualize low-energy molecular conformers with quantum mechanical accuracy")
-
-sidebar_cfg = build_sidebar_config()
-
-left, right = st.columns([1, 2])
-with left:
-    st.header("Input")
-    smiles = st.text_input(
-        "Enter SMILES",
-        "[H]c1c([H])c([H])c2c(c1[H])C(=O)N([C@@]1([H])C(=O)N([H])C(=O)C([H])([H])C1([H])[H])C2=O",
-        help="Thalidomide example with stereochemistry",
-    )
-    n_confs = st.slider("Number of conformers", min_value=1, max_value=20, value=10)
-    generate_button = st.button("Generate Conformers", type="primary")
-
-with right:
-    render_2d_preview(smiles)
-
-
-if generate_button and smiles:
-    mol_for_warning = Chem.MolFromSmiles(smiles)
-    if mol_for_warning is not None and len(Chem.GetMolFrags(mol_for_warning)) > 1:
-        st.warning(
-            "Disconnected fragments detected. Generation will run in permissive mode "
-            "(experimental for dimers/multimers)."
-        )
-
-    with st.spinner(f"Loading {sidebar_cfg.model_type} model..."):
-        model, base_cfg = load_model(sidebar_cfg.model_type)
-        run_cfg = clone_cfg(base_cfg)
-        run_cfg = set_cfg_timesteps(run_cfg, sidebar_cfg.n_steps)
-
-    generation_message=f"Generating {n_confs} conformers ({sidebar_cfg.n_steps} steps)..."
-    with st.spinner(generation_message):
-        generation_batchsize = int(
-            getattr(run_cfg.data, "inference_batch_size", getattr(run_cfg.data, "batch_size", n_confs))
-        )
-        generated_mols, reference_mols, gen_time_per_structure_s, error = generate_conformers_batch(
-            smiles, model, run_cfg, n_confs, generation_batch_size=generation_batchsize,
-            c_chirality=sidebar_cfg.c_chirality,
-        )
-
-    if error:
-        if "Disconnected fragments are not supported" in str(error):
-            st.warning(
-                "Disconnected fragments detected. Generation is experimental for dimers/multimers."
+    with right_v:
+        st.subheader("Conformer Table")
+        rows = []
+        for i in range(n_confs):
+            e_val = energies[i] if energies is not None and i < len(energies) and math.isfinite(energies[i]) else None
+            rel_val = (
+                estats.relative_energies[i]
+                if i < len(estats.relative_energies) and math.isfinite(estats.relative_energies[i])
+                else None
             )
-        else:
-            st.error(f"Error generating conformers: {error}")
-    elif generated_mols:
-        working_mols = generated_mols
-        working_refs = reference_mols
-        metrics_mols = generated_mols
-        metrics_refs = reference_mols
-        energies_kcal = None
-        optimization_metrics = None
+            rows.append(
+                {
+                    "Conf": i + 1,
+                    "Energy (kcal/mol)": round(e_val, 3) if e_val is not None else None,
+                    "ΔE (kcal/mol)": round(rel_val, 3) if rel_val is not None else None,
+                    "Topology": "✓" if topo_ok[i] else "✗",
+                    "Stereo": ("✓" if stereo_ok[i] else "✗") if has_stereo else "—",
+                }
+            )
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
+        all_sdf = mol_to_sdf_string(
+            mol,
+            name=entry["name"],
+            smiles=entry["smiles"],
+            model_name=results["model_name"],
+            energies=energies,
+            topology_ok=topo_ok,
+            stereo_ok=stereo_ok if has_stereo else None,
+        )
+        single_sdf = mol_to_sdf_string(
+            mol,
+            name=entry["name"],
+            smiles=entry["smiles"],
+            model_name=results["model_name"],
+            energies=energies,
+            topology_ok=topo_ok,
+            stereo_ok=stereo_ok if has_stereo else None,
+            conf_indices=[conf_idx],
+        )
+        st.download_button(
+            label="Download All Conformers (.sdf)",
+            data=all_sdf,
+            file_name=safe_filename_from_smiles(entry["name"], "_conformers.sdf"),
+            mime="chemical/x-mdl-sdfile",
+        )
+        st.download_button(
+            label=f"Download Conformer #{conf_num} (.sdf)",
+            data=single_sdf,
+            file_name=safe_filename_from_smiles(entry["name"], f"_conf_{conf_num}.sdf"),
+            mime="chemical/x-mdl-sdfile",
+        )
+
+
+def main() -> None:
+    st.set_page_config(page_title="LoQI Conformer Generator", page_icon="🧬", layout="wide")
+    st.title("🧬 LoQI: Low-Energy QM Informed Conformer Generator")
+    st.markdown("Generate, relax, and inspect 3D molecular conformers with LoQI v1.1.0 & AIMNet2.")
+
+    sidebar_cfg = build_sidebar_config()
+
+    left, right = st.columns([1, 2])
+    with left:
+        st.header("Input")
+        smiles_text = st.text_area(
+            "Enter SMILES (one per line for batch generation)",
+            value="O=C1CCC(=O)N1[C@H]2CCC(=O)NC2=O",
+            height=90,
+            help="Thalidomide default. Paste multiple lines for heterogeneous GPU batching.",
+        )
+        n_confs = st.slider("Conformers per molecule", min_value=1, max_value=200, value=10)
+        generate_button = st.button("Generate Conformers", type="primary")
+
+    smiles_lines = [
+        line.strip().split()[0]
+        for line in smiles_text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    with right:
+        if smiles_lines:
+            render_2d_preview(smiles_lines[0])
+
+    if generate_button and smiles_lines:
+        valid_mols: list[Chem.Mol] = []
+        valid_smiles: list[str] = []
+        with legacy_stereo_perception():
+            for smi in smiles_lines:
+                try:
+                    m, _ = prepare_molecule(smi, add_hs=True)
+                except ValueError as exc:
+                    st.error(f"Skipping {smi!r}: {exc}")
+                    continue
+                valid_mols.append(m)
+                valid_smiles.append(smi)
+
+        if not valid_mols:
+            st.stop()
+
+        ref_mols = [Chem.Mol(m) for m in valid_mols]
+        with st.spinner(f"Loading {sidebar_cfg.model_label}..."):
+            loaded = get_loaded_model(
+                sidebar_cfg.registry_name,
+                precision=sidebar_cfg.precision,
+                fast=sidebar_cfg.fast,
+                compile_model=sidebar_cfg.compile_model,
+                use_cuda_graphs=sidebar_cfg.use_cuda_graphs,
+            )
+
+        t0 = time.perf_counter()
+        spin_msg = (
+            f"Sampling {len(valid_mols)} molecule(s) × {n_confs} conformers "
+            f"({sidebar_cfg.solver}, {sidebar_cfg.n_steps} steps)..."
+        )
+        with st.spinner(spin_msg):
+            mols = generate_conformers(
+                valid_mols,
+                n_confs,
+                model=loaded,
+                seed=sidebar_cfg.seed,
+                steps=sidebar_cfg.n_steps,
+                add_hs=True,
+                batch_atoms=sidebar_cfg.batch_atoms,
+                c_chirality=sidebar_cfg.c_chirality,
+                solver=sidebar_cfg.solver,
+            )
+        gen_time = time.perf_counter() - t0
+
+        energies_per_mol: list[list[float]] | None = None
+        relax_stats: RelaxationStats | None = None
+        relax_time = 0.0
         if is_optimization_enabled(sidebar_cfg.postprocess_mode):
-            with st.spinner("Running optimization..."):
-                opt_result = evaluate_energies(
-                    working_mols, run_cfg, sidebar_cfg.opt_fmax, sidebar_cfg.opt_max_nstep
+            t_rel = time.perf_counter()
+            with st.spinner("Running AIMNet2 wB97M/CPCM relaxation..."):
+                mols, energies_per_mol, relax_stats = relax_conformers(
+                    mols,
+                    fmax=sidebar_cfg.opt_fmax,
+                    max_nstep=sidebar_cfg.opt_max_nstep,
+                    device=loaded.device,
+                    keep_unrelaxed_invalid=True,
+                    return_stats=True,
                 )
-
-            if not opt_result.success:
-                st.warning(opt_result.warning)
-                st.info("Continuing with generated conformers without optimization.")
-                if opt_result.raw_error:
-                    with st.expander("Optimization debug details"):
-                        st.code(opt_result.raw_error)
-            else:
-                working_mols = opt_result.molecules
-                metrics_mols = opt_result.molecules
-                energies_kcal = opt_result.energies_kcal
-                optimization_metrics = opt_result.metrics
+            relax_time = time.perf_counter() - t_rel
+            if relax_stats.n_skipped > 0:
+                st.warning(
+                    f"AIMNet2 skipped {relax_stats.n_skipped} conformer(s) (e.g., disconnected fragments); "
+                    "kept unrelaxed."
+                )
 
         if is_irmsd_enabled(sidebar_cfg.postprocess_mode):
-            with st.spinner("Running iRMSD unique-set selection..."):
-                unique_mols, selected_indices, irmsd_error = select_unique_with_irmsd(
-                    working_mols, rthr=sidebar_cfg.irmsd_rthr
+            with st.spinner("Running energy-ordered iRMSD deduplication..."):
+                try:
+                    deduped = []
+                    deduped_e: list[list[float]] | None = [] if energies_per_mol is not None else None
+                    for idx, m in enumerate(mols):
+                        me = energies_per_mol[idx] if energies_per_mol is not None else None
+                        pruned, keep = select_unique_irmsd(m, rthr=sidebar_cfg.irmsd_rthr, energies=me)
+                        deduped.append(pruned)
+                        if deduped_e is not None and me is not None:
+                            deduped_e.append([me[k] for k in keep])
+                    mols = deduped
+                    energies_per_mol = deduped_e
+                except ImportError as exc:
+                    st.error(str(exc))
+                    st.stop()
+
+        if energies_per_mol is not None:
+            sorted_mols = []
+            sorted_e = []
+            for m, me in zip(mols, energies_per_mol, strict=True):
+                sm, se, _ = sort_conformers_by_energy(m, me)
+                sorted_mols.append(sm)
+                sorted_e.append(se)
+            mols = sorted_mols
+            energies_per_mol = sorted_e
+
+        mol_entries = []
+        total_confs = 0
+        with st.spinner("Checking 3D topology and index-aware stereochemistry..."):
+            for idx, (m, ref, smi) in enumerate(zip(mols, ref_mols, valid_smiles, strict=True)):
+                topo_ok = check_mol_topology(m)
+                has_stereo, stereo_ok, _ = check_mol_stereochemistry(m, ref, allow_enantiomer_inversion=False)
+                me = energies_per_mol[idx] if energies_per_mol is not None else None
+                estats = compute_energy_stats(me, topology_ok=topo_ok, stereo_ok=stereo_ok)
+                total_confs += m.GetNumConformers()
+                mol_entries.append(
+                    {
+                        "name": smi,
+                        "smiles": smi,
+                        "mol": m,
+                        "energies": me,
+                        "energy_stats": estats,
+                        "topology_ok": topo_ok,
+                        "has_stereo": has_stereo,
+                        "stereo_ok": stereo_ok,
+                    }
                 )
-            if irmsd_error:
-                st.error(irmsd_error)
-                st.stop()
-            working_mols = unique_mols
-            working_refs = [working_refs[i] for i in selected_indices]
-            if energies_kcal is not None:
-                energies_kcal = np.array([energies_kcal[i] for i in selected_indices])
-            st.info(f"Unique conformers after iRMSD pruning: {len(working_mols)}")
-
-        with st.spinner("Checking topology and stereochemistry preservation..."):
-            topology_results_metrics = check_topology_preservation(metrics_mols)
-            stereo_results_metrics = check_stereochemistry_preservation(metrics_mols, metrics_refs)
-            topology_results_display = check_topology_preservation(working_mols)
-            stereo_results_display = check_stereochemistry_preservation(working_mols, working_refs)
-
-        if energies_kcal is not None:
-            energy_stats = get_energy_statistics(energies_kcal, topology_results_display, stereo_results_display)
-        else:
-            energy_stats = None
 
         st.session_state.generated_results = {
-            "smiles": smiles,
-            "generated_mols": generated_mols,
-            "working_mols": working_mols,
-            "working_refs": working_refs,
-            "metrics_mols": metrics_mols,
-            "metrics_refs": metrics_refs,
-            "energies_kcal": energies_kcal,
-            "optimization_metrics": optimization_metrics,
-            "topology_results_metrics": topology_results_metrics,
-            "stereo_results_metrics": stereo_results_metrics,
-            "topology_results_display": topology_results_display,
-            "stereo_results_display": stereo_results_display,
-            "energy_stats": energy_stats,
-            "gen_time_per_structure_s": gen_time_per_structure_s,
+            "model_name": loaded.name,
+            "molecules": mol_entries,
+            "gen_time_s": gen_time,
+            "relax_time_s": relax_time,
+            "relax_stats": relax_stats,
+            "throughput": total_confs / max(gen_time, 1e-6),
         }
-        if energy_stats is not None:
-            if energy_stats["has_preserved_conformers"]:
-                st.session_state.displayed_conformer = energy_stats["preserved_min_idx"] + 1
-            else:
-                st.session_state.displayed_conformer = energy_stats["min_idx"] + 1
-        else:
-            st.session_state.displayed_conformer = 1
 
-if "generated_results" in st.session_state:
-    render_generation_results(st.session_state.generated_results, st.session_state.generated_results["smiles"])
+    if "generated_results" in st.session_state:
+        render_generation_results(st.session_state.generated_results)
 
-st.markdown("---")
-st.markdown("**LoQI**: Low-energy QM Informed conformer generation with stereochemistry awareness")
+    st.markdown("---")
+    st.markdown("**LoQI**: Low-energy QM Informed conformer generation with stereochemistry awareness")
+
+
+if __name__ == "__main__":
+    main()
