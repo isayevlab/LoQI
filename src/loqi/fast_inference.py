@@ -9,8 +9,9 @@ memory pools, and dynamic-batch torch.compile.
 from __future__ import annotations
 
 import os
+import warnings
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -316,6 +317,12 @@ class FastDenseSampler:
         self.compile_model = bool(compile_model and self.device.type == "cuda")
         self.compile_mode = compile_mode
         self.compile_dynamic = bool(compile_dynamic)
+        if self.compile_model and use_cuda_graphs:
+            warnings.warn(
+                "compile_model=True takes precedence over use_cuda_graphs=True; disabling CUDA Graphs.",
+                UserWarning,
+                stacklevel=2,
+            )
         self.use_cuda_graphs = bool(use_cuda_graphs and self.device.type == "cuda" and not self.compile_model)
         self.max_cuda_graphs = max(1, int(max_cuda_graphs))
 
@@ -468,6 +475,20 @@ class FastDenseSampler:
         solver: str = "euler",
     ) -> list[np.ndarray]:
         """Generate conformers for a DenseBatch and return a list of ``(N_b, 3)`` arrays."""
+        if solver not in {"euler", "heun"}:
+            raise ValueError(f"Unsupported solver {solver!r}; expected 'euler' or 'heun'.")
+        timesteps = int(timesteps)
+        if timesteps < 1:
+            raise ValueError(f"timesteps must be at least 1, got {timesteps}.")
+        is_diffusion = hasattr(self.x_interp, "diffusion_type")
+        if is_diffusion:
+            expected_steps = int(self.x_interp.timesteps)
+            if timesteps != expected_steps:
+                raise ValueError(
+                    f"Discrete diffusion checkpoints require steps={expected_steps} (got {timesteps}); "
+                    "use a flow-matching model such as 'loqi_flow_v1.1.0' for variable step counts."
+                )
+
         dev = self.device
         # Transfer only the U unique graphs to GPU, compute static embeddings once,
         # and expand replicas on GPU!
@@ -538,7 +559,6 @@ class FastDenseSampler:
             x0 = x0 * scale
         x_t = x0
 
-        is_diffusion = hasattr(self.x_interp, "diffusion_type")
         pred_type = getattr(self.x_interp, "prediction_type", "data")
         vf_type = getattr(self.x_interp, "vector_field_type", "standard")
         inf_noise_sigma = float(getattr(self.x_interp, "inference_noise_sigma", 0.0))
@@ -611,8 +631,11 @@ class FastDenseSampler:
         edge_budget: int = DEFAULT_EDGE_BUDGET,
         use_buckets: bool | None = None,
         solver: str = "euler",
+        on_batch: Callable[[int, int, int], None] | None = None,
     ) -> dict[int, list[np.ndarray]]:
         """Sample conformers for heterogeneous unique graphs and regroup by ``mol_idx``."""
+        if solver not in {"euler", "heun"}:
+            raise ValueError(f"Unsupported solver {solver!r}; expected 'euler' or 'heun'.")
         if use_buckets is None:
             use_buckets = self.compile_model or self.use_cuda_graphs
         batches = pack_dense_batches(
@@ -622,8 +645,11 @@ class FastDenseSampler:
             use_buckets=use_buckets,
         )
         results: dict[int, list[np.ndarray]] = {g.mol_idx: [] for g in unique_graphs}
-        for batch in batches:
+        total_batches = len(batches)
+        for batch_idx, batch in enumerate(batches, start=1):
             coords_list = self.sample_batch(batch, timesteps=timesteps, solver=solver)
             for mol_idx, coords in zip(batch.mol_indices, coords_list, strict=True):
                 results[mol_idx].append(coords)
+            if on_batch is not None:
+                on_batch(batch_idx, total_batches, batch.batch_size)
         return results

@@ -1,199 +1,172 @@
-# Data Processing Utilities
+# Preparing LoQI training data
 
-This directory contains utilities and scripts for processing molecular datasets and converting them to PyTorch Geometric format.
+[LoQI](../README.md) · [Training and evaluation](../scripts/README.md) · [Inference](../docs/inference.md)
 
-> **Provenance:** `process_geom.py`, `process_qm9.py`, and their shared
-> `utils_data.py` utilities were inherited from the original NVIDIA Megalodon
-> codebase and retain their original license headers. `process_chembl3d.py` is
-> the LoQI-specific ChEMBL3D preprocessing entry point added in this repository.
+Sampling only needs a checkpoint. For training, choose the **processed
+release** to use the published files, **ChEMBL3D** to rebuild the standard
+splits, or **your own SDF** to prepare a new dataset.
 
-## Prerequisites
-
-Activate the required conda environment:
-```bash
-conda activate megalodon
-```
-
-## Usage
-
-### GEOM-Drugs Dataset Processing
-
-**Step 1: Download Data**
-
-Download MiDi **GEOM-Drugs** split files and place them in the raw folder:
-```bash
-mkdir -p drugs_data/raw
-cd drugs_data/raw
-wget -r -np -nH --cut-dirs=2 --reject "index.html*" https://bits.csb.pitt.edu/files/geom_raw/
-```
-
-**Step 2: Process Data**
+Run the commands below from the repository root in a Python 3.11+ environment.
 
 ```bash
-# Full processing
-python process_geom.py \
-    --raw_data_dir /path/to/geom/raw/data \
-    --save_data_folder /path/to/output/directory
-
-# Test mode (process only 10 molecules per split)
-python process_geom.py \
-    --raw_data_dir ../drugs_data/raw \
-    --save_data_folder ../drugs_data \
-    --test_mode
+python -m pip install -e ".[train]"
 ```
 
-**Input**: Directory containing `train_data.pickle`, `val_data.pickle`, `test_data.pickle`
-**Output**: Processed PyTorch Geometric datasets and comprehensive statistics
+## Processed release
 
-### **QM9** Dataset Processing
+Download the [processed data from KiltHub](https://doi.org/10.1184/R1/31441570).
+Follow the paths in the release's `sha256sums.txt` if the browser downloads
+individual files without their directories. Put the graph files and statistics
+together under `data/chembl3d_stereo/processed/`.
 
-**Data Sources**:
-The **QM9** dataset can be obtained from multiple sources:
-- **Primary**: `https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/molnet_publish/qm9.zip`
-- **Secondary**: `https://ndownloader.figshare.com/files/3195404`
-- **Preprocessed**: `https://data.pyg.org/datasets/qm9_v3.zip`
-
-**Download Commands**:
-
-```bash
-# Create directory for QM9 data
-mkdir -p qm9_data/raw
-cd qm9_data/raw
-
-# Download main QM9 dataset
-wget https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/molnet_publish/qm9.zip
-unzip qm9.zip
-rm qm9.zip
-
-# Download uncharacterized molecules list
-wget https://ndownloader.figshare.com/files/3195404
-mv 3195404 uncharacterized.txt
-
-# Verify files are present
-ls -la  # Should show: gdb9.sdf, gdb9.sdf.csv, uncharacterized.txt
+```text
+data/
+└── chembl3d_stereo/
+    └── processed/
+        ├── train_h.pt
+        ├── train_n_h.pickle
+        ├── val_h.pt
+        ├── test_h.pt
+        └── … remaining split statistics and metadata
 ```
 
-**Processing Options**:
-
-```bash
-# Basic processing
-python process_qm9.py \
-    --qm9_sdf_path /path/to/gdb9.sdf \
-    --save_data_folder /path/to/output/directory
-
-# With properties and custom splits
-python process_qm9.py \
-    --qm9_sdf_path /path/to/gdb9.sdf \
-    --save_data_folder /path/to/output/directory \
-    --properties_csv /path/to/gdb9.sdf.csv \
-    --train_ratio 0.8 \
-    --val_ratio 0.1 \
-    --random_seed 42
-```
-
-**Input Files**:
-- `gdb9.sdf` - Main molecular structures file
-- `gdb9.sdf.csv` - Molecular properties (optional)
-- `uncharacterized.txt` - List of invalid/uncharacterized molecules
-
-**Dataset Split**:
-- **Training**: 100,000 molecules (fixed)
-- **Test**: 10% of total dataset  
-- **Validation**: Remainder (total - 100,000 - test_size)
-
-**Output**: Train/val/test splits with molecular properties and comprehensive statistics
-
-## Output Structure
-
-Processing scripts generate the following structure:
-```
-output_directory/
-├── processed/
-│   ├── train_h.pt                    # PyTorch Geometric training data
-│   ├── val_h.pt                      # PyTorch Geometric validation data  
-│   ├── test_h.pt                     # PyTorch Geometric test data
-│   ├── train_atom_types_h.npy        # Atom type distributions
-│   ├── train_bond_types_h.npy        # Bond type distributions
-│   ├── train_charges_h.npy           # Charge distributions
-│   ├── train_bond_lengths_h.pickle   # Bond length statistics
-│   ├── train_angles_h.pickle         # Bond angle statistics
-│   ├── train_dihedrals_h.pickle      # Torsion angle statistics
-│   ├── train_smiles.pickle           # SMILES strings
-│   └── ... (similar files for val and test)
-```
-
-## Core Utilities
-
-- **`utils_data.py`**: Central module containing molecular geometry calculations, PyTorch Geometric conversion utilities, and statistics computation functions
-- **`process_geom.py`**: Process **GEOM-Drugs** dataset
-- **`process_qm9.py`**: Process **QM9** dataset
+Point `data.dataset_root` at `data/chembl3d_stereo`. The loader appends
+`processed`. The release also contains the legacy `loqi.ckpt` and
+`loqi_flow.ckpt` files. The [model registry](../docs/inference.md#models-and-performance)
+handles checkpoint downloads separately.
 
 ## ChEMBL3D stereo processing
 
-`process_chembl3d.py` recreates the standard
-`chembl3d_stereo/processed` training artifacts from a ChEMBL3D release. For
-each `mol_id`, it selects the conformer with the lowest absolute energy across
-all conformers and observed stereochemistry classes. The selected 3D geometry
-is combined with the matching size-grouped SDF topology and encoded with the
-same E/Z and tetrahedral stereo edges used by the inference app.
+Obtain the [raw ChEMBL3D release](https://doi.org/10.1184/R1/31428449).
+Follow the release README to verify and extract the archives. The example
+below assumes this layout, including the release's own Zarr loader.
 
-Preprocessing uses modern CIP neighbor ordering (RDKit >= 2026.03.1), including
-lowercase r/s centers. The lowest-priority neighbor is the reference, and local
-CW/CCW parity orients the triangle. Only centers with four explicit neighbors
-are encoded. CIP resource limits warn and omit unresolved centers, not molecules.
-The preprocessing manifest records the encoding and RDKit version.
+```text
+data/ChEMBL3D/
+├── scripts/sgdataset.py
+├── topologies/010.sdf
+└── zarr_database/
+```
 
-Run the small end-to-end smoke test first:
+[process_chembl3d.py](process_chembl3d.py) reads size groups and chooses the
+row with the lowest absolute `energy` for each `mol_id` across its observed
+stereo classes. It combines those coordinates with the matching SDF topology
+and encodes stereochemistry from the selected geometry.
+
+Start with up to 30 molecules from group `010`. A smoke run writes the full
+set of file types, so keep it separate from the training dataset.
 
 ```bash
 python data_processing/process_chembl3d.py \
-    --dataset_dir /path/to/ChEMBL3D \
-    --save_data_folder /tmp/chembl3d_smoke \
-    --test_mode
+  --dataset_dir data/ChEMBL3D --save_data_folder outputs/chembl_smoke --test_mode
 ```
 
-This processes 30 molecules from group `010`, but still writes every standard
-train/validation/test `.pt`, `.npy`, and `.pickle` artifact. It deliberately
-does not generate custom `test_small`, `test_cremp`, or `test_rot_bonds` sets.
-
-After the smoke test succeeds, process the complete release:
+Check `outputs/chembl_smoke/processed/preprocessing_manifest.json` for
+`missing_topologies`, `failed_conversions` and graph counts. For a larger
+pilot, use `--groups 10,12-15` and `--limit_molecules 500`. For the full
+release, omit the limits and choose an unused destination.
 
 ```bash
 python data_processing/process_chembl3d.py \
-    --dataset_dir /path/to/ChEMBL3D \
-    --save_data_folder /path/to/chembl3d_stereo
+  --dataset_dir data/ChEMBL3D --save_data_folder data/chembl3d_stereo
 ```
 
-The split is deterministic (80/10/10 with seed 42 by default). Existing
-standard files are protected unless `--overwrite` is supplied. Use `--groups`
-or `--limit_molecules` for other bounded runs.
+The processor writes two additional files under `processed/`.
+
+- `split_manifest.csv` records the selected source rows, IDs, energies,
+  stereo classes and split assignments **before** graph conversion.
+- `preprocessing_manifest.json` records selection and conversion counts,
+  split settings, RDKit version, stereo encoding and provenance hashes.
+
+The standard build covers train, validation and test. Use the processed
+release for its additional small-molecule, CREMP and rotatable-bond test sets.
 
 ## Generic 3D SDF processing
 
-`process_sdf.py` converts any SDF containing one 3D conformer per record to
-the same 42 train/validation/test artifacts used by `chembl3d_stereo`. It
-preserves explicit hydrogens, Kekulizes aromatic systems, and applies the same
-E/Z and tetrahedral stereo edge encoding as the ChEMBL3D preprocessing path.
+[process_sdf.py](process_sdf.py) reads an uncompressed SDF containing one
+finite 3D conformer per record. Supply explicit hydrogen coordinates for
+all-atom training. Each successful record contributes one graph, even when
+several records describe the same molecule.
 
-Run a bounded test first:
-
-```bash
-python data_processing/process_sdf.py \
-    --sdf_path /path/to/molecules.sdf \
-    --save_data_folder /tmp/sdf_smoke \
-    --test_mode
-```
-
-Then process the full SDF:
+**Choose identifiers before splitting.** The SDF title becomes the molecule
+ID. Give all conformers of one molecule the same title and different molecules
+distinct titles. Blank titles become `sdf_<record index>`. The splitter groups
+by ID, so it cannot detect the same structure under unrelated names.
 
 ```bash
 python data_processing/process_sdf.py \
-    --sdf_path /path/to/molecules.sdf \
-    --save_data_folder /path/to/finetuning_dataset
+  --sdf_path molecules.sdf --save_data_folder outputs/sdf_smoke --test_mode
 ```
 
-The default split is deterministic 80/10/10 with seed 42, matching the
-existing `chembl3d_stereo` dataset. For a 95/2.5/2.5 split, pass
-`--train_ratio 0.95 --val_ratio 0.025`. Input records must contain finite 3D
-coordinates; molecule names are read from the SDF title field, with generated
-IDs used when the title is empty.
+The smoke test stops after 30 successful conversions or the end of the file.
+Review conversion warnings and confirm all three splits are populated.
+Then run the full conversion in a separate directory.
+
+```bash
+python data_processing/process_sdf.py \
+  --sdf_path molecules.sdf --save_data_folder data/finetuning
+```
+
+Use `data.dataset_root=data/finetuning` in the
+[fine-tuning example](../scripts/README.md#fine-tune-or-resume).
+
+## Split rules and output checks
+
+Both LoQI processors use deterministic parent-ID assignments. The default
+target proportions are 80% train, 10% validation and 10% test with seed 42.
+For 95%, 2.5% and 2.5%, pass `--train_ratio 0.95 --val_ratio 0.025`. The test
+set receives the remainder.
+
+- ChEMBL variants such as `CHEMBL123_0` and `CHEMBL123_1` share the parent
+  `CHEMBL123`. Other IDs are matched literally. Each run needs at least three
+  distinct parents. Small sets may need the deterministic fallback to keep
+  all three splits nonempty. Exact record counts can differ from the targets.
+- Both paths Kekulize the topology and use [shared stereo encoding](../src/megalodon/data/stereo.py).
+  Modern CIP ordering covers R/S and lowercase r/s centers with four explicit
+  neighbors. The lowest-priority neighbor serves as the reference. If RDKit
+  hits a CIP resource limit, unresolved centers lose their tetrahedral edges
+  with a warning. The graph and E/Z edges are retained.
+- Expect 14 standard files per split, 42 in total. Each split has a PyTorch
+  Geometric graph file (`train_h.pt`, `val_h.pt` or `test_h.pt`), SMILES,
+  node counts and feature and geometry statistics. The
+  [standard suffix list](process_chembl3d.py) defines the exact filenames.
+  Existing standard files are protected unless you supply `--overwrite`.
+- Keep evaluation references independent of training data. Check parent
+  overlap explicitly when combining data sources or comparing against an
+  existing split. Matching split ratios alone cannot establish independence.
+
+## Other Megalodon datasets
+
+[process_geom.py](process_geom.py), [process_qm9.py](process_qm9.py) and
+[utils_data.py](utils_data.py) originated in NVIDIA Megalodon and retain
+their license headers. These are separate workflows from ChEMBL3D.
+
+### GEOM-Drugs
+
+Place the [MiDi split files](https://bits.csb.pitt.edu/files/geom_raw/)
+`train_data.pickle`, `val_data.pickle` and `test_data.pickle` in
+`data/geom/raw/`. Use trusted pickle files. The test run loads the splits
+and processes up to ten molecules per split with up to five conformers each.
+
+```bash
+python data_processing/process_geom.py \
+  --raw_data_dir data/geom/raw --save_data_folder outputs/geom_smoke --test_mode
+```
+
+For the complete set, remove `--test_mode` and change the output directory.
+
+### QM9
+
+Extract [QM9](https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/molnet_publish/qm9.zip)
+into `data/qm9/raw/`. The properties CSV is optional.
+
+```bash
+python data_processing/process_qm9.py \
+  --qm9_sdf_path data/qm9/raw/gdb9.sdf --properties_csv data/qm9/raw/gdb9.sdf.csv \
+  --save_data_folder data/qm9 --random_seed 42
+```
+
+For full QM9, the script reserves 100,000 molecules for training, 10% of
+the total for testing and the remainder for validation. For fewer than
+100,000 converted molecules, it uses 80% for training and 10% for testing.
+Inspect `processed/split_info.pickle` and the per-split files after conversion.

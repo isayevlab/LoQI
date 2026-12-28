@@ -1,47 +1,76 @@
-# LoQI Conformer Generation App
+# LoQI in the browser
 
-A Streamlit web application for generating and analyzing molecular conformers using LoQI diffusion and flow-matching models.
+[LoQI](../README.md) · [CLI and Python](../docs/inference.md) · [Terminal interface](../docs/inference.md#terminal-interface)
 
-## Usage
+## Run locally
+
+From the [source checkout](../README.md#install-from-source), run the following
+commands in your Python environment. The Streamlit entry point lives in the
+repository.
 
 ```bash
-# Activate environment
-conda activate loqi
-
-# Run the app
+python -m pip install -e ".[app,postprocess]"
 streamlit run app/app.py
 ```
 
-## Input
+Open the local URL printed by Streamlit. The first generation downloads and
+verifies the selected checkpoint. To prepare a machine for offline sampling,
+run `loqi download` for the default checkpoint beforehand. For the interactive
+3D view, the browser must also be able to load the 3Dmol.js viewer.
 
-- **SMILES string**: Molecular structure (defaults to a "good" thalidomide example)
-- **Number of conformers**: 1-20 conformers to generate
-- **Model type**: Flow Matching v1.1.0 (default), Diffusion, or Flow Matching
-- **Sampling steps**:
-  - Diffusion: fixed at 25
-  - Flow Matching / Flow Matching v1.1.0: 1-100 (default 25)
-- **Postprocessing mode**:
-  - `none`
-  - `optimization`
-  - `optimization + irmsd unique set selection`
+## Generate a batch
 
-## Output
+1. Paste one SMILES per line into **Input**. The app uses the first token on
+   each line and ignores blank lines and `#` comments. The 2D preview shows
+   the first molecule. Use the [batch CLI](../docs/inference.md#batch-input-and-output)
+   for named compounds or per-molecule counts.
+2. Choose **Conformers per molecule** (1–200). To test both a tetrahedral
+   center and a double bond, try the two lines below with three conformers each.
+3. Leave **Flow Matching v1.1.0** selected for a first run. It defaults to
+   Euler, 25 steps and seed 42. Heun requires the fast sampler. The legacy
+   diffusion checkpoint uses a fixed 25 steps.
+4. Choose a postprocessing mode and click **Generate Conformers**. After
+   changing inputs or settings, click again to update the results.
 
-- **3D visualization** of the best conformer (topology + stereochemistry preserved)
-- **Energy statistics** (relative to minimum energy)
-- **Preservation metrics** (topology %, stereochemistry %)
-- **Generation time per structure** (seconds)
-- **Conformer table** with detailed analysis
-- **Downloadable SDF files** with energy annotations
-
-## Requirements
-
-### Model Files
-- Checkpoints (`loqi_flow_v1.1.0`, `loqi`, `loqi_flow`) are downloaded and verified automatically via `loqi.registry` (or loaded from `data/` if present locally)
-- AIMNet2 model (`src/megalodon/metrics/aimnet2/cpcm_model/wb97m_cpcms_v2_0.jpt`)
-
-### Python Packages
-Additional requirements for the app. 
-```bash
-pip install -r app/requirements.txt
+```text
+C[C@H](O)F
+CC/C=C/C
 ```
+
+| Postprocessing | Result |
+| --- | --- |
+| `optimization` (default) | Relax with AIMNet2 and sort by energy. |
+| `optimization + irmsd` | Relax and keep the lowest-energy representative per cluster. |
+| `irmsd only` | Remove duplicates in sampling order without computing energies. |
+| `none` | Inspect the sampled coordinates directly. |
+
+The default force threshold is 0.05 eV/Å with a 250-step limit. The tight
+preset uses 0.002 eV/Å and 3,000 steps. Both use the same AIMNet2 ωB97M/CPCM
+potential. The default iRMSD threshold is 0.125 Å.
+
+## Inspect and export
+
+![LoQI showing a thalidomide conformer, energy table, stereo checks and SDF downloads](../assets/app.png)
+
+- Use **Select Molecule** for batches. Review **Topology Preserved** and
+  **Stereo Preserved** for that molecule. N/A means there was no scored
+  stereochemistry. The timing and relaxation statistics cover the run.
+- **Select Conformer** starts at the lowest-energy structure passing both
+  checks when available. The energy differences use the minimum of the
+  entire selected molecule's ensemble, even if that structure failed a check.
+  Inspect the table for failures and the convergence metric for incomplete
+  optimizations. Disconnected structures skipped by AIMNet2 retain their
+  original coordinates without a relaxation energy.
+- **Download All Conformers** saves the current molecule's ensemble.
+  **Download Conformer** saves just the displayed structure. A single-record
+  export keeps the relative energy and minimum flag from its parent ensemble.
+  The viewer numbers conformers from one. SDF `loqi_conformer_id` starts at zero.
+
+## Memory and shared sessions
+
+Lower **Batch atoms** under **GPU Engine & Performance** for large molecules.
+Zero selects the automatic budget. **Clear Model Cache** clears Streamlit's
+shared in-memory resources. The downloaded checkpoint files remain on disk.
+Sessions share checkpoints and serialize generation and AIMNet2 evaluation
+within a server process. See [model and device settings](../docs/inference.md#models-and-performance)
+for additional options.

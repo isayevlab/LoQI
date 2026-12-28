@@ -103,14 +103,17 @@ def load_model(cfg_path: Path, ckpt_name_or_path: str | Path, n_steps: int):
 
     ckpt_path = checkpoint_path(ckpt_name_or_path)
     cfg = OmegaConf.load(str(cfg_path))
+    OmegaConf.update(cfg, "sample.node_distribution", None, force_add=True)
+    bp = BatchPreProcessor(cfg.data.aug_rotations, cfg.data.scale_coords)
     model = Graph3DInterpolantModel.load_from_checkpoint(
         str(ckpt_path),
         loss_params=cfg.loss,
         interpolant_params=cfg.interpolant,
         sampling_params=cfg.sample,
-        batch_preprocessor=BatchPreProcessor(cfg.data.aug_rotations, cfg.data.scale_coords),
+        batch_preprocessor=bp,
         weights_only=False,
     )
+    model.batch_preprocessor = bp
     cfg.interpolant.timesteps = int(n_steps)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     return model.to(device).eval(), cfg
@@ -189,6 +192,8 @@ def benchmark_manifest(
                 )
 
                 generated = []
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
                 t0 = time.perf_counter()
                 for batch in loader:
                     batch = batch.to(model.device)
@@ -197,6 +202,8 @@ def benchmark_manifest(
                     generated.extend(
                         [write_coords_to_mol(m, c) for m, c in zip(batch["mol"], coords_list)]
                     )
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
                 gen_time = time.perf_counter() - t0
                 record["gen_time_s"] = f"{gen_time:.6f}"
                 record["gen_time_per_conf_s"] = f"{gen_time / max(len(generated), 1):.6f}"
@@ -204,6 +211,8 @@ def benchmark_manifest(
                 post = generated
 
                 if run_optimization:
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
                     t1 = time.perf_counter()
                     post, _, opt_err = sc.optimize_with_aimnet(
                         generated,
@@ -219,6 +228,8 @@ def benchmark_manifest(
                         if irmsd_err is not None:
                             raise RuntimeError(irmsd_err)
                         post = uniq
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
                     opt_time = time.perf_counter() - t1
                     record["opt_time_s"] = f"{opt_time:.6f}"
                     record["opt_time_per_conf_s"] = f"{opt_time / max(len(generated), 1):.6f}"

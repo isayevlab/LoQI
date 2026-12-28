@@ -14,6 +14,7 @@ from tqdm import tqdm
 
 from loqi.api import iter_sampled_batches, load_model
 from loqi.featurize import build_sampling_loader, load_molecules, mols_to_data_list
+from loqi.postprocess import validate_relaxation_inputs
 from megalodon.data.statistics import Statistics
 from megalodon.metrics.conformer_evaluation_callback import (
     ConformerEvaluationCallback,
@@ -37,6 +38,7 @@ def optimize_with_aimnet(
     aimnet_path = cfg.evaluation.energy_metrics_args.model_path or str(BUNDLED_AIMNET2_MODEL)
     if not os.path.exists(str(aimnet_path)):
         return None, None, f"AIMNet2 model not found: {aimnet_path}"
+    validate_relaxation_inputs(molecules, bundled=str(aimnet_path) == str(BUNDLED_AIMNET2_MODEL))
     if opt_batch_size is None:
         opt_batch_size = int(getattr(cfg.evaluation.energy_metrics_args, "batchsize", 100))
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -228,23 +230,28 @@ def main():
     skip_eval = not args.eval
     references = [] if not skip_eval else None
     ids = []
+    source_indices = []
     timesteps = args.n_steps
 
     n_failed = 0
     for batch, coords_list in tqdm(iter_sampled_batches(loaded, loader, steps=timesteps), desc="Sampling"):
-        for mol, coords in zip(batch["mol"], coords_list, strict=True):
+        for mol, coords, source in zip(batch["mol"], coords_list, batch.mol_idx.tolist(), strict=True):
             if not np.isfinite(coords).all():
                 n_failed += 1
                 continue
             generated.append(write_coords_to_mol(mol, coords))
             if not skip_eval:
                 references.append(mol)
+            source_indices.append(source)
             ids.append(mol.GetProp("_Name") if mol.HasProp("_Name") else "NA")
     if n_failed:
         print(f"Skipped {n_failed} conformers with non-finite coordinates.")
 
     energies = None
     if args.postprocess in {"optimization", "optimization+irmsd"}:
+        from megalodon.metrics.molecule_metrics_aimnet2 import is_valid
+
+        valid_mask = [is_valid(m) for m in generated]
         optimized, energies, opt_error = optimize_with_aimnet(
             generated,
             cfg,
@@ -255,6 +262,11 @@ def main():
         if opt_error is not None:
             raise RuntimeError(opt_error)
         generated = optimized
+        if len(optimized) != len(valid_mask):
+            source_indices = [idx for idx, ok in zip(source_indices, valid_mask, strict=True) if ok]
+            ids = [item for item, ok in zip(ids, valid_mask, strict=True) if ok]
+            if references is not None:
+                references = [item for item, ok in zip(references, valid_mask, strict=True) if ok]
         if hasattr(energies, "detach"):
             energies = energies.detach().cpu().numpy()
         else:
@@ -262,10 +274,23 @@ def main():
         print(f"Optimization complete: {len(generated)} conformers.")
 
     if args.postprocess == "optimization+irmsd":
-        unique_mols, selected_indices, irmsd_error = select_unique_with_irmsd(generated, rthr=args.irmsd_rthr)
-        if irmsd_error is not None:
-            raise RuntimeError(irmsd_error)
-        generated = unique_mols
+        # Group conformers by molecule identity before iRMSD so multi-molecule inputs never collide.
+        groups_by_mol: dict[int, list[int]] = {}
+        for idx, source in enumerate(source_indices):
+            groups_by_mol.setdefault(source, []).append(idx)
+        selected_indices: list[int] = []
+        for idxs in groups_by_mol.values():
+            sub_mols = [generated[i] for i in idxs]
+            sub_e = [float(energies[i]) for i in idxs] if energies is not None else None
+            if sub_e is not None:
+                order = sorted(range(len(sub_mols)), key=lambda k: sub_e[k])
+                sub_mols = [sub_mols[k] for k in order]
+                idxs = [idxs[k] for k in order]
+            _, local_sel, irmsd_error = select_unique_with_irmsd(sub_mols, rthr=args.irmsd_rthr)
+            if irmsd_error is not None:
+                raise RuntimeError(irmsd_error)
+            selected_indices.extend(idxs[k] for k in local_sel)
+        generated = [generated[i] for i in selected_indices]
         ids = [ids[i] for i in selected_indices]
         if references is not None:
             references = [references[i] for i in selected_indices]
@@ -296,7 +321,7 @@ def main():
 
     if not skip_eval and references and has_3d_input:
         if not cfg.data.get("dataset_root"):
-            raise ValueError("--eval needs a config with data.dataset_root (e.g. scripts/conf/loqi/loqi.yaml).")
+            raise ValueError("--eval needs a config with data.dataset_root (e.g. scripts/conf/loqi/loqi_flow.yaml).")
         stats = Statistics.load_statistics(cfg.data.dataset_root + "/processed", "train")
         eval_cb = ConformerEvaluationCallback(
             timesteps=timesteps,

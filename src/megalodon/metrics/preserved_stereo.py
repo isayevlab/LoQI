@@ -97,7 +97,15 @@ def check_stereochemistry_match(
 
     ez_total = len(ref_ez)
     if ez_total > 0:
-        ez_matched = sum(1 for idx, code in ref_ez.items() if gen_ez.get(idx) == code)
+        # Atom alignment does not reorder RDKit's bond table.
+        ez_matched = 0
+        for idx, code in ref_ez.items():
+            bond = ref_eval.GetBondWithIdx(idx)
+            a, b = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+            if max(a, b) < mol_eval.GetNumAtoms():
+                generated = mol_eval.GetBondBetweenAtoms(a, b)
+                if generated is not None and gen_ez.get(generated.GetIdx()) == code:
+                    ez_matched += 1
         ez_match = ez_matched == ez_total
     else:
         ez_matched = 0
