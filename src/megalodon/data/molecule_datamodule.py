@@ -62,24 +62,9 @@ class MoleculeDataModule(LightningDataModule):
         self.sampler_kwargs = sampler_kwargs
         self.pin_memory = True
         
-        try:
-            self.train_dataset = MoleculeDataset(
-                split="train",
-                root=self.dataset_root,
-                processed_folder=self.processed_folder
-            )
-            self.val_dataset = MoleculeDataset(
-                split="val",
-                root=self.dataset_root,
-                processed_folder=self.processed_folder,
-            )
-            self.test_dataset = MoleculeDataset(
-                split="test",
-                root=self.dataset_root,
-                    processed_folder=self.processed_folder,
-                )
-        except Exception as e:
-            print(f"Error loading dataset: {e}")
+        self.train_dataset = MoleculeDataset(dataset_root, processed_folder, "train")
+        self.val_dataset = MoleculeDataset(dataset_root, processed_folder, "val")
+        self.test_dataset = MoleculeDataset(dataset_root, processed_folder, "test")
 
     def train_dataloader(self):
         """Returns the DataLoader for training dataset."""
@@ -87,7 +72,7 @@ class MoleculeDataModule(LightningDataModule):
 
     def val_dataloader(self):
         """Returns the DataLoader for validation dataset."""
-        return self._create_dataloader(self.val_dataset, self.inference_batch_size, shuffle=True)
+        return self._create_dataloader(self.val_dataset, self.inference_batch_size, shuffle=False)
 
     def test_dataloader(self):
         """Returns the DataLoader for test dataset."""
@@ -135,6 +120,7 @@ class MoleculeDataModule(LightningDataModule):
                 batch_size=batch_size,
                 shuffle=shuffle,
                 sampler=sampler,
+                is_train=is_train,
                 **self.sampler_kwargs,
             )
         else:

@@ -362,7 +362,10 @@ class Graph3DInterpolantModel(pl.LightningModule):
 
     def calculate_loss(self, batch, out, time, stage="train"):
         batch_geo = batch.batch
-        batch_size = int(batch.batch.max()) + 1
+        batch_size = batch.num_graphs if hasattr(batch, "num_graphs") else int(batch.batch.max()) + 1
+        # Lightning weights epoch reductions by the number of structures.
+        # Training step logs stay local to avoid synchronizing every update.
+        log_options = dict(batch_size=batch_size, sync_dist=stage == "val")
         ws_t = self.interpolants[self.global_variable].loss_weight_t(time)
         loss = 0
         predictions = {}
@@ -403,7 +406,7 @@ class Graph3DInterpolantModel(pl.LightningModule):
                         batch_geo, out[f'{key}_logits'], true_data, batch_weight=ws_t, level=level
                     )
 
-            self.log(f"{stage}/{key}_loss", sub_loss, batch_size=batch_size, prog_bar=True)
+            self.log(f"{stage}/{key}_loss", sub_loss, prog_bar=True, **log_options)
             loss = loss + sub_loss
 
             if loss_fn.use_distance in ["single", "triple"]:
@@ -415,18 +418,17 @@ class Graph3DInterpolantModel(pl.LightningModule):
                     batch_geo, out[f'{key}_hat'], batch[f'{key}'], z_hat, time=time
                 )
                 distance_loss = distance_loss_tp + distance_loss_tz + distance_loss_pz
-                self.log(f"{stage}/distance_loss", distance_loss, batch_size=batch_size)
-                self.log(f"{stage}/distance_loss_tp", distance_loss_tp, batch_size=batch_size)
-                self.log(f"{stage}/distance_loss_tz", distance_loss_tz, batch_size=batch_size)
-                self.log(f"{stage}/distance_loss_pz", distance_loss_pz, batch_size=batch_size)
+                self.log(f"{stage}/distance_loss", distance_loss, **log_options)
+                self.log(f"{stage}/distance_loss_tp", distance_loss_tp, **log_options)
+                self.log(f"{stage}/distance_loss_tz", distance_loss_tz, **log_options)
+                self.log(f"{stage}/distance_loss_pz", distance_loss_pz, **log_options)
                 loss = loss + loss_fn.distance_scale * distance_loss
         if self.loss_fn is not None:
             add_loss = self.loss_fn(batch, out, time, ws_t, stage=stage)
             loss += add_loss
-            self.log(f"{stage}/additional_loss_term", add_loss, batch_size=batch_size,
-                     prog_bar=True)
-        self.log(f"{stage}/loss", loss, batch_size=batch_size)
-        self.log(f"{stage}/loss_epoch", loss, batch_size=batch_size, on_step=False, on_epoch=True)
+            self.log(f"{stage}/additional_loss_term", add_loss, prog_bar=True, **log_options)
+        self.log(f"{stage}/loss", loss, **log_options)
+        self.log(f"{stage}/loss_epoch", loss, batch_size=batch_size, on_step=False, on_epoch=True, sync_dist=True)
         return loss, predictions
 
     def forward(self, batch, time):

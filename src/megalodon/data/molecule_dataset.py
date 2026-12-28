@@ -44,6 +44,13 @@ class MoleculeDataset(InMemoryDataset):
             ds = torch.load(self.processed_paths[0])
         self.data, self.slices = ds[0], ds[1]
 
+    def get(self, idx):
+        data = super().get(idx)
+        if self.split != "train":
+            # Stable global position for capped validation across batch sizes and ranks.
+            data.record_id = int(idx)
+        return data
+
     @property
     def processed_dir(self) -> str:
         return join(self.root, self.processed_folder)
