@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "loqi"
-version = "1.1.0"
+version = "1.2.0rc1"
 description = "LoQI: scalable low-energy molecular conformer generation with quantum mechanical accuracy"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -49,6 +49,12 @@ loqi = "loqi.cli:main"
 Homepage = "https://github.com/isayevlab/LoQI"
 Repository = "https://github.com/isayevlab/LoQI"
 Checkpoints = "https://doi.org/10.1184/R1/31441570"
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src", "scripts", "tests", "app", "data_processing", "docs", "assets",
+    "README.md", "CHANGELOG.md", "LICENSE.md", "megalodon_licence", "requirements.txt",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/megalodon", "src/loqi"]

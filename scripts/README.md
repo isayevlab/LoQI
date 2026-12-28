@@ -143,3 +143,78 @@ relaxation and report hardware, precision, batch size and warm-up policy.
   per-InChIKey SDF files plus `loqi_inference_summary.json`.
 - [sample.py](sample.py) runs Megalodon molecule generation with a matching
   checkpoint, configuration and dataset statistics.
+
+## Validation and checkpoint selection
+
+The LoQI configurations use MiDi. It computes the number of records that fit
+the pair budget before loading each batch. Training shuffles within capacity
+groups and applies the configured size factors. Inspect the MiDi log for
+record, batch, padding and rank counts. Recheck epoch length and learning-rate
+schedules when continuing a run that previously dropped examples during
+collation. If using your own Lightning trainer with MiDi, set
+`use_distributed_sampler=False`. MiDi shards the complete batches itself.
+
+Validation and test preserve input order before sharding and omit training
+repetitions. The conformer callback selects the first `evaluation.max_molecules`
+dataset positions globally. It pools the selected molecule pairs on rank zero
+and broadcasts the computed metrics. Keep the validation set at least as large
+as the worker count. Fixed positions define coverage. Generated geometries
+can still depend on seed, batch layout and device.
+
+- `opt_median_relative_energy` remains the checkpoint criterion. For each
+  eligible structure, subtract its reference geometry's AIMNet2 energy
+  from its optimized energy, in kcal/mol. The score uses the lower median
+  over finite pairs passing the bonded-distance screen, including capped
+  optimizations. Compare like protocols and inspect `opt_relative_energy_count`.
+- `opt_median_relative_energy_converged` restricts the same comparison to
+  converged pairs. Its denominator is `opt_relative_energy_converged_count`.
+- `rs_score` defaults to strict absolute configuration for scored molecules.
+  `rs_score_reflection_tolerant` also accepts a global inversion. Check
+  `rs_count` and `ez_count` before interpreting rates.
+- Bond-length, angle and dihedral distribution distances use shared
+  geometry classes with multiple generated observations. Each `_coverage`
+  value gives the fraction of reference observations in comparable classes.
+  An unavailable score is NaN. Use a fixed parent-disjoint holdout for model
+  comparisons and retain the original split identifiers.
+
+Only resume from trusted Lightning checkpoints. Resumption restores optimizer
+state and configuration objects as well as model parameters.
+
+## Benchmark the inference API
+
+Run [benchmark_inference.py](benchmark_inference.py) on a CUDA system with
+Triton and BF16 support. The default pilot includes repeated and changing
+shapes, the default flow checkpoint, and a graph cache under pressure.
+
+```bash
+python scripts/benchmark_inference.py --output outputs/inference.json --profile
+python scripts/benchmark_inference.py --matrix --panels small macrocycles \
+  --layouts uniform --counts 1 4 --steps 8 25 --solvers euler heun \
+  --engines fp32-triton bf16-triton graphs --output outputs/subset.json
+```
+
+The script limits PyTorch to 9% of the selected GPU's memory by default.
+Use `--memory-fraction` to select a suitable budget. The unrestricted
+`--matrix` sweep includes compilation, large ensembles and multiple solvers.
+Check available memory with a small subset first. Add `--relax-steps 250` to
+time a separate AIMNet2 run. Set `--repeats` above the pilot default of three
+before drawing conclusions about tail latency.
+
+The JSON separates model loading, sampler setup, first invocation, warm
+sampling and export. GPU timings use synchronization. Compare peak allocated
+and reserved memory and inspect graph hits, captures and fallbacks. First
+invocations in one process can share kernel caches. Use fresh processes and
+compiler caches for independent cold-start comparisons.
+
+In one shared L40S pilot with PyTorch 2.9.1+cu128, Triton 3.5.1, seed 42 and
+Euler stepping, warmed median throughput in conformers per second was as follows.
+
+| Workload | BF16 Triton | BF16 Triton with CUDA graphs |
+| --- | ---: | ---: |
+| 16 conformers, up to 24 atoms, 8 steps | 50.63 | 147.30 |
+| 16 conformers, up to 56 atoms, 8 steps | 49.45 | 70.21 |
+| 4 conformers, 54–96 atoms, 25 steps | 2.05 | 9.07 |
+
+Replay matched eager BF16 coordinates on these layouts. Changing precision
+can change the sampled conformers. The pilot measures software behavior on
+these inputs only. Verify energy, stereo and coverage on your own panel.

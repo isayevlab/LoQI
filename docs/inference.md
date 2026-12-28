@@ -35,7 +35,7 @@ total and records how many were actually written.
 ```bash
 printf 'smiles,name,count\nCCO,ethanol,2\nC[C@H](O)F,fluoroethanol,3\n' > library.csv
 loqi sample -i library.csv --n-confs-col count --seed 42 \
-  --topology-check --stereo-check --summary-json run.json -o library.sdf.gz
+  --topology-check --stereo-check --clash-check --summary-json run.json -o library.sdf.gz
 loqi check -i library.sdf.gz --json
 ```
 
@@ -47,10 +47,16 @@ loqi check -i library.sdf.gz --json
 | JSON | Supply a list such as `["CCO", {"smiles":"CCN","name":"ethylamine","n_confs":2}]`. |
 | SDF or gzipped SDF | `sample` treats each record as a separate input, including 2D structures. New conformers replace the original coordinates. |
 
+Keep titles on one line and use positive integer counts. Surrounding spaces
+in CSV headers are trimmed. Inspect `n_input_records` and `skipped_inputs` in
+the summary for rejected records and their source rows. A malformed record
+can cause a strict run to return 1 even when some structures were written.
+
 Choose `-o FILE` or `--output-dir DIR`. File extensions select SDF, gzipped SDF,
 XYZ or multi-model PDB. Use SDF to keep bonds, stereochemistry and properties.
 Split output uses sanitized names with suffixes to resolve collisions within
-the run. Choose a fresh directory to protect earlier runs.
+the run. Keep structure and summary destinations distinct. Choose a fresh
+directory to protect earlier runs.
 
 ```bash
 printf 'CCO ethanol\nCCN ethylamine\n' | loqi sample -i - -n 2 --output-dir structures
@@ -87,8 +93,10 @@ loqi sample 'C[C@H](O)CC' -n 6 --relax --irmsd --energy-window 5 \
    omitted and counted in `loqi_failed`.
 2. **Relax.** `sample --relax-steps` and `relax --steps` cap the FIRE optimizer
    at 250 steps by default. The default force threshold is 0.05 eV/Å. Reaching
-   the step limit does not establish convergence. Skipped conformers are dropped
-   unless you use `relax --keep-invalid`, which keeps them without an energy.
+   the step limit does not establish convergence. A capped result can have a
+   finite energy. Review convergence separately. To retain the original
+   coordinates of skipped or failed conformers without a finite energy, pass
+   `--keep-invalid` to `relax` or `sample --relax`.
 3. **Deduplicate.** iRMSD uses a default threshold of 0.125 Å. The first member
    of each cluster survives. Finite energies are considered in ascending order,
    with input order breaking ties. Without energies, input order decides.
@@ -97,23 +105,34 @@ loqi sample 'C[C@H](O)CC' -n 6 --relax --irmsd --energy-window 5 \
    `--energy-window` is in kcal/mol above each molecule's minimum and excludes
    nonfinite energies. Then `--top-k` caps the count per molecule. Without
    relaxation, `sample --top-k` keeps the first K and `--energy-window` is unavailable.
-5. **Check.** `--topology-check` and `--stereo-check` annotate the output.
-   `--filter-topology` and `--filter-stereo` also discard failures. These filters
-   run after selection, so fewer than K conformers may remain.
+5. **Check.** `--topology-check`, `--stereo-check` and `--clash-check` annotate
+   the output. Use `--filter-topology`, `--filter-stereo` or `--filter-clashes`
+   to discard failures after selection. Fewer than K conformers may remain.
+
+The topology screen tests bonded distances within 40% of the expected
+covalent lengths. It cannot detect coincident nonbonded atoms. The optional
+clash screen flags nonbonded pairs closer than 0.6 times the sum of their
+RDKit van der Waals radii. It includes explicit hydrogens and excludes directly
+bonded pairs. Treat both screens as geometric heuristics.
 
 ### Reading the results
 
 - `loqi_model`, `loqi_smiles` and `loqi_conformer_id` identify the model,
-  reference and conformer in a sampled SDF. `loqi_topology_ok` and
-  `loqi_stereo_ok` appear when requested.
+  reference and conformer in a sampled SDF. `loqi_topology_ok`,
+  `loqi_stereo_ok` and `loqi_clash_ok` record the requested checks. Unscored
+  stereo has no SDF flag.
 - `Energy_kcal_mol` is the AIMNet2 energy. `Relative_Energy_kcal_mol` and
   `Is_Lowest_Energy` use the lowest finite energy in each output ensemble.
   Compare conformers of the same molecular species. A relative energy of zero
   identifies the best energy observed in this set.
 - `sample --strict` returns status 1 for invalid inputs, failed samples, skipped
-  relaxations or failed requested checks, including failures removed by filters.
+  or failed relaxations, or failed requested checks, including failures removed by filters.
   Output can still be written. The per-molecule counts in `--summary-json`
-  reflect the retained structures.
+  reflect the retained structures. The run totals include `n_confs_requested`,
+  `n_confs_generated`, `n_confs_filtered_qc`, `n_confs_written` and separate
+  `n_relax_converged`, `n_relax_capped`, `n_relax_failed` and `n_relax_skipped`.
+  A step cap alone does not trigger strict failure. The `settings` object records
+  effective model settings. Loading, sampling, relaxation and export are timed separately.
 - `loqi check` reports pass counts. Inspect `topology_rate` and `stereo_rate` in
   its JSON output when automating acceptance. A successful command can report
   failed conformers. A null stereo rate means no scored stereochemistry.
@@ -122,8 +141,13 @@ For a single species, pass `--ref-smiles` to check against the intended graph.
 For example, run `loqi check -i pentene.sdf --ref-smiles 'CC/C=C/C'` on the
 [quick-start output](../README.md#quick-start). Otherwise LoQI looks for
 `loqi_smiles`, then a title it can parse as SMILES, and falls back to the
-structure's own stereo labels. An external reference gives an independent
-check. A different molecular graph raises an error. The checker expands
+structure's own stereo labels. A malformed declared `loqi_smiles` raises an
+error unless you provide an explicit override. Inspect `reference_source` for
+each molecule. Use an external reference for an independent check. The
+`stereo_strict_rate` requires absolute stereochemistry. The
+`stereo_reflection_tolerant_rate` also accepts a global inversion.
+`--allow-enantiomer` selects the latter for `stereo_rate`. `check --clash-check`
+adds `clash_free_rate`. A different molecular graph raises an error. The checker expands
 implicit hydrogens on a copy and compares E/Z bonds by aligned atom endpoints.
 
 ## Python workflows
@@ -154,10 +178,17 @@ print(stats.n_relaxed, stats.n_skipped, count)
   validates copies of RDKit inputs, preserves existing atom order and raises
   `ValueError` on invalid input. Supply one positive count or one per input.
 - `relax_conformers` returns molecules and a nested list of kcal/mol energies.
-  Set `keep_unrelaxed_invalid=True` to retain skipped structures with NaN energies.
+  Set `keep_unrelaxed_invalid=True` to retain skipped or failed structures with
+  NaN energies. Pass `return_stats=True` for a third result. Its `n_relaxed`
+  counts both `n_converged` and `n_capped`. Supply finite coordinates, including
+  real positions for explicit H atoms. Avoid adding H atoms at the origin.
 - `sort_conformers_by_energy(mol, energies, energy_window=5, top_k=3)` returns
   the selected molecule, its energies and original indices.
-- `check_mol_topology(mol)` returns one flag per conformer.
+- `write_conformers` expects per-molecule metadata and per-conformer arrays
+  matching the input ensemble lengths. Duplicate conformer IDs are handled on
+  a private copy so geometries and energy annotations stay aligned.
+- `check_mol_topology(mol)` returns one **pass** flag per conformer.
+  `check_mol_clashes(mol, vdw_scale=0.6)` returns True for a **clash**.
   `check_mol_stereochemistry(mol, ref_mol)` returns a stereo-presence flag,
   per-conformer results and details.
 
@@ -169,8 +200,13 @@ print(stats.n_relaxed, stats.n_skipped, count)
 | `loqi_flow` | Legacy flow matching, 25 steps by default | `loqi_flow.yaml` |
 | `loqi` | Legacy diffusion, exactly 25 steps | `loqi.yaml` |
 
-Use `--model NAME` or `load_model(NAME)`. For the legacy models, enable
-`--c-chirality` to match carbon-only R/S conditioning. Flow models support
+Use `--model NAME` or `load_model(NAME)`. Implicit configurations always come
+from the package. Use `--config PATH` or `config=PATH` to override a model's
+configuration. Inspect `LoadedModel.config_path` to verify the selected file.
+A corrupt file causes `loqi models --verify` to exit unsuccessfully.
+
+For the legacy models, enable `--c-chirality` to match carbon-only R/S
+conditioning. Flow models support
 variable step counts. Euler is the default. Heun requires the fast flow
 sampler. Compare settings on representative molecules before reducing steps.
 
@@ -192,18 +228,27 @@ checkpoints, for example `load_model("my-flow.ckpt", config="loqi_flow.yaml")`.
   `--relax-batch-size` for relaxation if memory is tight. The dense sampler
   budgets padded atom pairs, so the atom budget is a reference value at
   50 atoms per molecule. Its default corresponds to 3,750 atoms at that size.
+  If one padded graph exceeds the budget, increase it only if memory allows.
 - **Precision and compilation.** `--precision auto` uses BF16 where supported
   on CUDA and FP32 on CPU. Choose `--compile` or `--cuda-graphs` for repeated
   GPU workloads. Compilation takes precedence if both are set. `--no-fast`
-  selects the legacy sampler.
+  selects the legacy sampler. CUDA graphs are opt-in. The first batch of a
+  new shape runs eagerly, repeated shapes can be captured, and infrequent
+  shapes can fall back to eager execution when the cache is busy. The default
+  `--max-cuda-graphs` is eight. Evaluate numerical and timing behavior on your
+  own molecules before changing precision or enabling compilation.
 - **Repeatability.** The default seed is 42. `--random-seed` or `seed=None`
-  leaves the random generators unseeded by LoQI. Keep model, device, precision,
+  allows the random streams to advance. Seeded API requests preserve caller
+  RNG state, including on failure. Loading the model inside the call or
+  supplying a preloaded model gives the same sampling start. Keep model, device, precision,
   batch layout and software versions fixed when comparing seeded runs.
   `--deterministic` requests deterministic PyTorch algorithms with warnings.
 - **Serving.** A loaded model caches the two most recent dense sampler
   configurations. Generation and AIMNet2 evaluation run serially in one process
   to protect random seeds, graph buffers and precision settings. Batch molecules
-  in one call for throughput.
+  in one call for throughput. Use `loaded.clear_cuda_graphs()` to release
+  captures or `loaded.clear_sampler_cache()` to also release the dense model
+  copies. Both keep the original checkpoint in memory.
 
 ## Terminal interface
 
@@ -220,3 +265,7 @@ Use `loqi tui --classic` to force the Rich interface over SSH.
 Textual accepts comma-separated SMILES in the form. Editing the loaded list
 switches to inline molecules. Keep file input unchanged to retain its names
 and JSON per-molecule counts. Use the CLI for custom CSV column mappings.
+
+Use the Textual molecule selector to browse the whole batch. The log lists
+skipped inputs and relaxation warnings. The printed CLI command includes
+`--keep-invalid` when relaxation retains unoptimized records.

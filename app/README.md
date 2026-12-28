@@ -27,7 +27,7 @@ run `loqi download` for the default checkpoint beforehand. For the interactive
 2. Choose **Conformers per molecule** (1–200). To test both a tetrahedral
    center and a double bond, try the two lines below with three conformers each.
 3. Leave **Flow Matching v1.1.0** selected for a first run. It defaults to
-   Euler, 25 steps and seed 42. Heun requires the fast sampler. The legacy
+   Euler, 25 steps and seed 42. Heun is available only for flow models with the fast sampler enabled. The legacy
    diffusion checkpoint uses a fixed 25 steps.
 4. Choose a postprocessing mode and click **Generate Conformers**. After
    changing inputs or settings, click again to update the results.
@@ -52,9 +52,11 @@ potential. The default iRMSD threshold is 0.125 Å.
 
 ![LoQI showing a thalidomide conformer, energy table, stereo checks and SDF downloads](../assets/app.png)
 
-- Use **Select Molecule** for batches. Review **Topology Preserved** and
-  **Stereo Preserved** for that molecule. N/A means there was no scored
-  stereochemistry. The timing and relaxation statistics cover the run.
+- Use **Select Molecule** for batches. Review **Bond lengths** and
+  **Strict stereo** for that molecule. N/A means there was no scored
+  stereochemistry. Bond lengths are screened within 40% of expected bonded
+  distances. Use `loqi check --clash-check` on the exported SDF to inspect
+  nonbonded contacts. The timing and relaxation statistics cover the run.
 - **Select Conformer** starts at the lowest-energy structure passing both
   checks when available. The energy differences use the minimum of the
   entire selected molecule's ensemble, even if that structure failed a check.

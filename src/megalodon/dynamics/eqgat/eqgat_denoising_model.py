@@ -118,7 +118,6 @@ class EQGATGlobalEdgeConvFinal(MessagePassing, ABC):
         emlp = False
 
         if edge_mp:
-            from torch_sparse import SparseTensor
             if emlp:
                 self.edge_lin = nn.Sequential(
                     DenseLayer(2 * edge_dim + 3, edge_dim, activation=nn.SiLU()),
@@ -170,6 +169,8 @@ class EQGATGlobalEdgeConvFinal(MessagePassing, ABC):
                 - idx_kj (torch.Tensor): Edge indices (k-j) in the triplets.
                 - idx_ji (torch.Tensor): Edge indices (j->i) in the triplets.
         """
+        from torch_sparse import SparseTensor
+
         assert edge_index.size(0) == 2
         input_edge_index = edge_index.clone()
         source, target = edge_index  # j->i
