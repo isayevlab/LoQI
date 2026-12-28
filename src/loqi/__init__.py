@@ -3,7 +3,7 @@
 from importlib.metadata import PackageNotFoundError, version
 
 from loqi.api import LoadedModel, generate_conformers, load_model
-from loqi.registry import MODELS, ModelEntry, checkpoint_path
+from loqi.registry import DEFAULT_MODEL, MODELS, ModelEntry, checkpoint_path
 
 try:
     __version__ = version("loqi")
@@ -11,6 +11,7 @@ except PackageNotFoundError:
     __version__ = "0.0.0"
 
 __all__ = [
+    "DEFAULT_MODEL",
     "MODELS",
     "LoadedModel",
     "ModelEntry",

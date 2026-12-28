@@ -6,7 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from loqi.registry import MODELS, checkpoint_path, default_cache_dir
+from loqi.registry import DEFAULT_MODEL, MODELS, checkpoint_path, default_cache_dir
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -21,7 +21,9 @@ def build_parser() -> argparse.ArgumentParser:
     sample.add_argument("--n-confs", type=int, default=10, help="Conformers per molecule (default: 10).")
     sample.add_argument("--output", type=Path, required=True, help="Output SDF file (one record per conformer).")
     sample.add_argument(
-        "--model", default="loqi", help=f"Registered model ({', '.join(MODELS)}) or checkpoint path (default: loqi)."
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Registered model ({', '.join(MODELS)}) or checkpoint path (default: {DEFAULT_MODEL}).",
     )
     sample.add_argument(
         "--config", default=None, help="Bundled config name or YAML path; needed for checkpoints outside the registry."
@@ -35,9 +37,51 @@ def build_parser() -> argparse.ArgumentParser:
     sample.add_argument(
         "--no-add-hs", dest="add_hs", action="store_false", help="Do not add hydrogens to the input SMILES."
     )
+    sample.add_argument(
+        "--c-chirality",
+        action="store_true",
+        default=False,
+        help="Restrict tetrahedral R/S conditioning to four-neighbor carbon centers (for legacy checkpoints).",
+    )
+    sample.add_argument(
+        "--precision",
+        choices=("auto", "bf16", "fp32"),
+        default="auto",
+        help="Compute precision for the fast GPU engine (default: auto -> bf16 on Ampere+ GPUs, fp32 on CPU).",
+    )
+    sample.add_argument(
+        "--compile",
+        dest="compile_model",
+        action="store_true",
+        default=False,
+        help="Enable torch.compile(mode='reduce-overhead') for maximum GPU throughput on repeated/large batches.",
+    )
+    sample.add_argument(
+        "--cuda-graphs",
+        action="store_true",
+        default=False,
+        help="Enable per-bucket CUDA Graph capture (low-latency GPU speedup without Inductor compile wait).",
+    )
+    sample.add_argument(
+        "--no-fast",
+        dest="fast",
+        action="store_false",
+        default=True,
+        help="Disable the fast dense GPU engine and use the legacy PyG sampler.",
+    )
+    sample.add_argument(
+        "--solver",
+        choices=("euler", "heun"),
+        default="euler",
+        help="ODE solver for flow-matching models (default: euler).",
+    )
 
     download = sub.add_parser("download", help="Download a registered checkpoint into the cache and print its path.")
-    download.add_argument("--model", default="loqi", help=f"Registered model ({', '.join(MODELS)}); default: loqi.")
+    download.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Registered model ({', '.join(MODELS)}); default: {DEFAULT_MODEL}.",
+    )
     download.add_argument(
         "--cache-dir",
         type=Path,
@@ -83,7 +127,15 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
         print("error: no valid SMILES", file=sys.stderr)
         return 1
 
-    loaded = load_model(args.model, device=args.device, config=args.config)
+    loaded = load_model(
+        args.model,
+        device=args.device,
+        config=args.config,
+        precision=args.precision,
+        fast=args.fast,
+        compile_model=args.compile_model,
+        use_cuda_graphs=args.cuda_graphs,
+    )
     mols = generate_conformers(
         valid,
         args.n_confs,
@@ -92,6 +144,12 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
         steps=args.steps,
         add_hs=args.add_hs,
         batch_atoms=args.batch_atoms,
+        c_chirality=args.c_chirality,
+        fast=args.fast,
+        precision=args.precision,
+        compile_model=args.compile_model,
+        use_cuda_graphs=args.cuda_graphs,
+        solver=args.solver,
     )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)

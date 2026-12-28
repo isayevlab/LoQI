@@ -53,13 +53,7 @@ X_MAP = {
     ],
 }
 
-FULL_ATOM_ENCODER = {
-    "H": 0, "B": 1, "C": 2, "N": 3, "O": 4, "F": 5,
-    "Al": 6, "Si": 7, "P": 8, "S": 9, "Cl": 10, "As": 11,
-    "Br": 12, "I": 13, "Hg": 14, "Bi": 15, "Se": 16
-}
-
-DEFAULT_CHARGES_DICT = {-2: 0, -1: 1, 0: 2, 1: 3, 2: 4, 3: 5}
+from megalodon.data.chemistry import DEFAULT_CHARGES_DICT, FULL_ATOM_ENCODER
 
 
 # ===============================

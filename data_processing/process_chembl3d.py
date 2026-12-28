@@ -140,7 +140,7 @@ def split_conformers(
     if len(records) < 3:
         raise ValueError("At least three selected molecules are required for three splits")
 
-    parents = {parent_mol_id(record.mol_id) for record in records}
+    parents = {parent_mol_id(_record_mol_id(record)) for record in records}
     if len(parents) < 3:
         raise ValueError("At least three parent molecules are required for three splits")
 
@@ -174,8 +174,17 @@ def split_conformers(
 
     splits = {name: [] for name in SPLIT_NAMES}
     for record in records:
-        splits[parent_splits[parent_mol_id(record.mol_id)]].append(record)
+        splits[parent_splits[parent_mol_id(_record_mol_id(record))]].append(record)
     return splits
+
+
+def _record_mol_id(record) -> str:
+    """Extract molecule identifier from either SelectedConformer (.mol_id) or PyG Data (.chemblid)."""
+    if hasattr(record, "mol_id"):
+        return str(record.mol_id)
+    if hasattr(record, "chemblid"):
+        return str(record.chemblid)
+    raise AttributeError(f"Record of type {type(record).__name__} has neither 'mol_id' nor 'chemblid'")
 
 
 _CHEMBL_VARIANT = re.compile(r"^(CHEMBL\d+)(?:_\d+)?$")
@@ -196,7 +205,7 @@ def stable_split_value(parent_id: str, seed: int) -> float:
 def audit_split_parents(splits: Mapping[str, Sequence[SelectedConformer]]) -> dict[str, int]:
     """Require disjoint parent identities and return parent counts."""
     parent_sets = {
-        name: {parent_mol_id(record.mol_id) for record in splits[name]}
+        name: {parent_mol_id(_record_mol_id(record)) for record in splits[name]}
         for name in SPLIT_NAMES
     }
     for left_index, left in enumerate(SPLIT_NAMES):

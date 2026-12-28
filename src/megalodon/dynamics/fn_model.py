@@ -134,9 +134,15 @@ class TimestepEmbedder(nn.Module):
             nn.Linear(hidden_size, hidden_size, bias=True),
         )
         self.frequency_embedding_size = frequency_embedding_size
+        half = frequency_embedding_size // 2
+        self.register_buffer(
+            "_freqs",
+            torch.exp(-math.log(10000) * torch.arange(start=0, end=half, dtype=torch.float32) / half),
+            persistent=False,
+        )
 
     @staticmethod
-    def timestep_embedding(t, dim, max_period=10000):
+    def timestep_embedding(t, dim, max_period=10000, freqs=None):
         """
         Create sinusoidal timestep embeddings.
         :param t: a 1-D Tensor of N indices, one per batch element.
@@ -146,11 +152,11 @@ class TimestepEmbedder(nn.Module):
         :return: an (N, D) Tensor of positional embeddings.
         """
         # https://github.com/openai/glide-text2im/blob/main/glide_text2im/nn.py
-        half = dim // 2
-        freqs = torch.exp(
-            -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32) / half).to(
-            device=t.device
-        )
+        if freqs is None:
+            half = dim // 2
+            freqs = torch.exp(
+                -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32, device=t.device) / half
+            )
         args = t[:, None].float() * freqs[None]
         embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
         if dim % 2:
@@ -158,7 +164,7 @@ class TimestepEmbedder(nn.Module):
         return embedding
 
     def forward(self, t, batch=None):
-        t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
+        t_freq = self.timestep_embedding(t, self.frequency_embedding_size, freqs=self._freqs)
         t_emb = self.mlp(t_freq)
         return t_emb
 
@@ -311,9 +317,9 @@ class XEGNNK(nn.Module):
                            dim_size=X.shape[0])
         X_out = X + x_update
         if self.use_cross_product:
-            mean = scatter(X, index=batch, dim=0, reduce='mean', dim_size=X.shape[0])
-            x_src = X[source] - mean[source]
-            x_tgt = X[target] - mean[target]
+            mean = scatter(X, index=batch, dim=0, reduce='mean')
+            x_src = X[source] - mean[batch[source]]
+            x_tgt = X[target] - mean[batch[target]]
             cross = torch.cross(x_src, x_tgt, dim=1)
             cross = cross / (1 + torch.linalg.norm(cross, dim=1, keepdim=True))
             coor_wij_cross = self.phi_x_cross(m_ij)

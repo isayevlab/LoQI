@@ -19,34 +19,13 @@ from copy import deepcopy
 import torch
 from lightning import pytorch as pl
 
+from megalodon.data.chemistry import FULL_ATOM_DECODER as full_atom_decoder
+from megalodon.data.chemistry import FULL_ATOM_ENCODER as full_atom_encoder
 from megalodon.metrics.molecule import get_molecules
 from megalodon.metrics.molecule_metrics_2d import Molecule2DMetrics
 from megalodon.metrics.molecule_metrics_3d import Molecule3DMetrics
 from megalodon.metrics.molecule_novelty_similarity import MoleculeTrainDataMetrics
 from megalodon.metrics.molecule_stability_2d import Molecule2DStability
-
-
-full_atom_encoder = {
-    "H": 0,
-    "B": 1,
-    "C": 2,
-    "N": 3,
-    "O": 4,
-    "F": 5,
-    "Al": 6,
-    "Si": 7,
-    "P": 8,
-    "S": 9,
-    "Cl": 10,
-    "As": 11,
-    "Br": 12,
-    "I": 13,
-    "Hg": 14,
-    "Bi": 15,
-    "Se": 16
-}
-
-full_atom_decoder = dict(map(reversed, full_atom_encoder.items()))
 
 
 class MoleculeEvaluationCallback(pl.Callback):

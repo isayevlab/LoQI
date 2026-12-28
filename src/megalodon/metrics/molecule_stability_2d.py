@@ -118,7 +118,7 @@ def is_valid_mol(rdmol):
             status = 1
         except Chem.rdchem.KekulizeException:
             status = 2
-        except Chem.rdchem.AtomKekulizeException or ValueError:
+        except (Chem.rdchem.AtomKekulizeException, ValueError):
             status = 3
     return status
 
@@ -171,10 +171,12 @@ class Molecule2DStability:
         validity = len(valid_smiles) / len(generated) if generated else 0
         self.validity_metric.update(value=validity, weight=len(generated))
         
-        valid_smiles, duplicate_ids = canonicalize_list(valid_smiles)
-        valid_molecules = [mol for i, mol in enumerate(valid_molecules) if i not in duplicate_ids]
+        canonical_smiles = []
+        for smi in valid_smiles:
+            m = Chem.MolFromSmiles(smi)
+            canonical_smiles.append(Chem.MolToSmiles(m, canonical=True) if m is not None else smi)
 
-        return valid_smiles, valid_molecules, validity
+        return canonical_smiles, valid_molecules, validity
 
     def evaluate(self, generated):
         """

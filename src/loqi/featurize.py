@@ -14,9 +14,14 @@ from torch_geometric.data import Data
 from torch_geometric.loader import DataLoader
 
 from megalodon.data.adaptive_dataloader import AdaptiveBatchSampler
+from megalodon.data.chemistry import FULL_ATOM_ENCODER as full_atom_encoder
 from megalodon.data.stereo import add_stereo_bonds
-from megalodon.inference.validation import SUPPORTED_ELEMENTS, validate_rdkit_mol, validate_smiles
-from megalodon.metrics.conformer_evaluation_callback import full_atom_encoder
+from megalodon.inference.validation import (
+    SUPPORTED_ELEMENTS,
+    _check_mol_compatibility,
+    validate_rdkit_mol,
+    validate_smiles,
+)
 
 CHIRAL_EDGE_TYPES = (7, 8)
 EZ_EDGE_TYPES = {Chem.BondStereo.STEREOE: 5, Chem.BondStereo.STEREOZ: 6}
@@ -107,23 +112,36 @@ def mols_to_data_list(
 ) -> list[Data]:
     """Create ``n_confs`` graph copies per molecule.
 
-    Each copy stores its source index in ``mol_idx`` for regrouping after batching.
+    Featurizes each unique molecule once and clones lightweight tensor views for
+    replicas. Each copy stores its source index in ``mol_idx`` for regrouping.
     """
     data_list = []
     for mol_idx, mol in enumerate(mols):
         if mol is None or mol.GetNumAtoms() == 0:
             continue
-        for _ in range(n_confs):
-            copy = Chem.Mol(mol)
-            data = mol_to_data(
-                copy,
-                Chem.MolToSmiles(copy),
-                use_3d_input=use_3d_input,
-                use_stereo_bonds=use_stereo_bonds,
-                c_chirality=c_chirality,
+        base_mol = Chem.Mol(mol)
+        base_data = mol_to_data(
+            base_mol,
+            Chem.MolToSmiles(base_mol),
+            use_3d_input=use_3d_input,
+            use_stereo_bonds=use_stereo_bonds,
+            c_chirality=c_chirality,
+        )
+        base_data.mol_idx = mol_idx
+        data_list.append(base_data)
+        for _ in range(1, n_confs):
+            replica = Data(
+                x=base_data.x.clone(),
+                edge_index=base_data.edge_index.clone(),
+                edge_attr=base_data.edge_attr.clone(),
+                pos=base_data.pos.clone(),
+                charges=base_data.charges.clone(),
+                smiles=base_data.smiles,
+                mol=Chem.Mol(base_mol),
+                chemblid=base_data.chemblid,
+                mol_idx=mol_idx,
             )
-            data.mol_idx = mol_idx
-            data_list.append(data)
+            data_list.append(replica)
     return data_list
 
 
@@ -143,17 +161,9 @@ def _parse_supported_smiles(smiles: str, add_hs: bool):
     if mol_roundtrip is None:
         return None, None, f"Revalidation failed after canonicalization: {canonical!r}.", None
     mol_checked = Chem.AddHs(mol_roundtrip) if add_hs else mol_roundtrip
-    for atom in mol_checked.GetAtoms():
-        symbol = atom.GetSymbol()
-        if symbol not in SUPPORTED_ELEMENTS:
-            return (
-                None,
-                None,
-                f"Unsupported element: '{symbol}'. Supported: {', '.join(sorted(SUPPORTED_ELEMENTS))}.",
-                None,
-            )
-        if atom.GetNumRadicalElectrons() > 0:
-            return None, None, f"Radical electrons are not supported (atom {atom.GetIdx()} {atom.GetSymbol()}).", None
+    compatibility_error = _check_mol_compatibility(mol_checked)
+    if compatibility_error is not None:
+        return None, None, compatibility_error, None
     warning = "Disconnected fragments detected. Proceeding in permissive mode (experimental for dimers/multimers)."
     return mol_checked, canonical, None, warning
 
@@ -191,10 +201,19 @@ def load_molecules(input_path_or_smiles: str, add_hs: bool = True) -> tuple[list
                 if err is not None:
                     errors.append(f"SDF entry {idx}: {err}")
                     continue
+                if add_hs:
+                    mol_out = Chem.Mol(mol)
+                    Chem.SanitizeMol(mol_out)
+                    mol_out = Chem.AddHs(mol_out, addCoords=mol_out.GetNumConformers() > 0)
+                    mol = mol_out
                 mols.append(mol)
         elif input_path_or_smiles.endswith((".smi", ".smiles")):
             with open(input_path_or_smiles) as fh:
-                smiles_list = [line.strip().split()[0] for line in fh if line.strip()]
+                smiles_list = [
+                    line.strip().split()[0]
+                    for line in fh
+                    if line.strip() and not line.lstrip().startswith("#")
+                ]
             mols = []
             for i, smi in enumerate(smiles_list):
                 mol, _, err, warning = _parse_supported_smiles(smi, add_hs=add_hs)

@@ -4,9 +4,8 @@ from tqdm.auto import tqdm
 from time import perf_counter
 
 
-@torch.jit.script
-class FIRE():
-    def __init__(self, M:int, N:int, device:'str'):
+class FIRE:
+    def __init__(self, M: int, N: int, device: str):
         ## default parameters
         self.dt_max = 0.1
         self.Nmin = 5
@@ -29,19 +28,26 @@ class FIRE():
             a = self.a.unsqueeze(-1).unsqueeze(-1)
             v = self.v
             f = forces
-            self.v = (1.0 - a) * v + a * v.flatten(-2, -1).norm(p=2, dim=-1).unsqueeze(-1).unsqueeze(-1) * f / f.flatten(-2, -1).norm(p=2, dim=-1).unsqueeze(-1).unsqueeze(-1)
+            v_norm = v.flatten(-2, -1).norm(p=2, dim=-1).unsqueeze(-1).unsqueeze(-1)
+            f_norm = f.flatten(-2, -1).norm(p=2, dim=-1).clamp(min=1e-12).unsqueeze(-1).unsqueeze(-1)
+            self.v = (1.0 - a) * v + a * v_norm * f / f_norm
+            w_N = self.Nsteps > self.Nmin
+            self.dt[w_N] = (self.dt[w_N] * self.finc).clamp(max=self.dt_max)
+            self.a[w_N] *= self.fa
             self.Nsteps += 1
         elif w_vf.any():
             a = self.a[w_vf].unsqueeze(-1).unsqueeze(-1)
             v = self.v[w_vf]
             f = forces[w_vf]
-            self.v[w_vf] = (1.0 - a) * v + a * v.flatten(-2, -1).norm(p=2, dim=-1).unsqueeze(-1).unsqueeze(-1) * f / f.flatten(-2, -1).norm(p=2, dim=-1).unsqueeze(-1).unsqueeze(-1)
+            v_norm = v.flatten(-2, -1).norm(p=2, dim=-1).unsqueeze(-1).unsqueeze(-1)
+            f_norm = f.flatten(-2, -1).norm(p=2, dim=-1).clamp(min=1e-12).unsqueeze(-1).unsqueeze(-1)
+            self.v[w_vf] = (1.0 - a) * v + a * v_norm * f / f_norm
 
             w_N = self.Nsteps > self.Nmin
             w_vfN = w_vf & w_N
             self.dt[w_vfN] = (self.dt[w_vfN] * self.finc).clamp(max=self.dt_max)
             self.a[w_vfN] *= self.fa
-            self.Nsteps[w_vfN] += 1
+            self.Nsteps[w_vf] += 1
 
         w_vf = ~w_vf
         if w_vf.all():
@@ -58,7 +64,7 @@ class FIRE():
         dt = self.dt.unsqueeze(-1).unsqueeze(-1)
         self.v += dt * forces
         dr = dt * self.v
-        normdr = dr.flatten(-2, -1).norm(p=2, dim=-1).unsqueeze(-1).unsqueeze(-1)
+        normdr = dr.flatten(-2, -1).norm(p=2, dim=-1).clamp(min=1e-12).unsqueeze(-1).unsqueeze(-1)
         dr *= (self.maxstep / normdr).clamp(max=1.0)
         return dr
 
@@ -106,12 +112,14 @@ def group_opt(model, coord, numbers, charge, batchsize=None, fmax=2e-3, max_nste
     pbar = tqdm(total=len(coord), leave=True)
     pbar1 = tqdm(total=max_nstep, leave=False)
     _t = perf_counter()
+    e = torch.empty(0, device=coord.device, dtype=torch.double)
+    f = torch.empty(0, coord.shape[1], 3, device=coord.device, dtype=coord.dtype)
     with torch.no_grad():
-      while istep < max_nstep:
+      while act_coord.numel() > 0 and max_nstep > 0:
         _need_ext = False
 
         with torch.enable_grad():
-          act_coord.requires_grad_(True)
+          act_coord = act_coord.detach().requires_grad_(True)
           d = dict(coord=act_coord, numbers=act_numbers, charge=act_charge)
           dout = model(d)
           e = dout['energy']
@@ -120,84 +128,103 @@ def group_opt(model, coord, numbers, charge, batchsize=None, fmax=2e-3, max_nste
           else:
               f = - torch.autograd.grad([e.sum()], [act_coord], retain_graph=False)[0]
 
-        w = act_nstep >= max_nstep
-        if w.any():
-           nw = ~w
-           unconverged_coord.append(act_coord[w].detach())
-           unconverged_idx.append(act_idx[w])
-           unconverged_energy.append(e[w].detach())
-           nstep[act_idx[w]] = act_nstep[w].long()
-           runtime[act_idx[w]] = act_runtime[w]
-           act_idx = act_idx[nw]
-           act_coord = act_coord[nw]
-           act_numbers = act_numbers[nw]
-           act_charge = act_charge[nw]
-           act_runtime = act_runtime[nw]
-           act_nstep = act_nstep[nw]
-           f = f[nw]
-           e = e[nw]
-           opt.clean(nw)
-           _need_ext = True
-
-        if istep and not istep % 10:
+        if istep > 0 and istep % 10 == 0:
           _t1 = perf_counter()
-          act_runtime += (_t1 - _t) / act_runtime.shape[0]
+          act_runtime += (_t1 - _t) / max(act_runtime.shape[0], 1)
           _t = _t1
           act_nstep += 10
-          _fmax = f.norm(dim=-1).max(dim=-1)[0]
-          w = _fmax < fmax
-          if w.any():
-            pbar.update(w.sum().item())
-            num_converged += w.sum().item()
-            converged_coord.append(act_coord[w].detach())
-            converged_idx.append(act_idx[w])
-            converged_energy.append(e[w].detach())
-            nstep[act_idx[w]] = act_nstep[w].long()
-            runtime[act_idx[w]] = act_runtime[w]
+          valid_atom_mask = (act_numbers != 0).unsqueeze(-1)
+          _fmax = (f * valid_atom_mask).norm(dim=-1).max(dim=-1)[0]
+          w_conv = _fmax < fmax
+          if w_conv.any():
+            pbar.update(w_conv.sum().item())
+            num_converged += w_conv.sum().item()
+            converged_coord.append(act_coord[w_conv].detach())
+            converged_idx.append(act_idx[w_conv])
+            converged_energy.append(e[w_conv].detach())
+            nstep[act_idx[w_conv]] = act_nstep[w_conv].long()
+            runtime[act_idx[w_conv]] = act_runtime[w_conv]
 
-            nw = ~w
+            nw = ~w_conv
             act_idx = act_idx[nw]
             act_coord = act_coord[nw]
             act_numbers = act_numbers[nw]
             act_charge = act_charge[nw]
             act_runtime = act_runtime[nw]
             act_nstep = act_nstep[nw]
-
             f = f[nw]
+            e = e[nw]
             opt.clean(nw)
-            _need_ext = act_i <= coord.shape[0]
+            _need_ext = act_i < coord.shape[0]
 
-        _prev_istep = istep
+          w_max = act_nstep >= max_nstep
+          if w_max.any():
+            nw = ~w_max
+            unconverged_coord.append(act_coord[w_max].detach())
+            unconverged_idx.append(act_idx[w_max])
+            unconverged_energy.append(e[w_max].detach())
+            nstep[act_idx[w_max]] = act_nstep[w_max].long()
+            runtime[act_idx[w_max]] = act_runtime[w_max]
+            act_idx = act_idx[nw]
+            act_coord = act_coord[nw]
+            act_numbers = act_numbers[nw]
+            act_charge = act_charge[nw]
+            act_runtime = act_runtime[nw]
+            act_nstep = act_nstep[nw]
+            f = f[nw]
+            e = e[nw]
+            opt.clean(nw)
+            _need_ext = act_i < coord.shape[0]
+        elif act_nstep.numel() > 0 and (act_nstep >= max_nstep).any():
+          w_max = act_nstep >= max_nstep
+          nw = ~w_max
+          unconverged_coord.append(act_coord[w_max].detach())
+          unconverged_idx.append(act_idx[w_max])
+          unconverged_energy.append(e[w_max].detach())
+          nstep[act_idx[w_max]] = act_nstep[w_max].long()
+          runtime[act_idx[w_max]] = act_runtime[w_max]
+          act_idx = act_idx[nw]
+          act_coord = act_coord[nw]
+          act_numbers = act_numbers[nw]
+          act_charge = act_charge[nw]
+          act_runtime = act_runtime[nw]
+          act_nstep = act_nstep[nw]
+          f = f[nw]
+          e = e[nw]
+          opt.clean(nw)
+          _need_ext = act_i < coord.shape[0]
 
         istep += 1
 
         assert act_coord.shape[0] == opt.v.shape[0]
         if act_coord.numel() > 0:
-            act_coord += opt(f)
+            act_coord = act_coord.detach() + opt(f)
 
-        if _need_ext: 
-            _n_add = batchsize - act_idx.shape[0] 
-            act_idx = torch.cat([act_idx, idx[act_i:act_i+_n_add]], dim=0)
-            _n1 = act_coord.shape[0]
-            act_coord = torch.cat([act_coord, coord[act_i:act_i+_n_add]], dim=0)
-            act_numbers = torch.cat([act_numbers, numbers[act_i:act_i+_n_add]], dim=0)
-            act_charge = torch.cat([act_charge, charge[act_i:act_i+_n_add]], dim=0)
-            act_runtime = torch.cat([
-                act_runtime,
-                torch.zeros(act_charge.shape[0] - act_runtime.shape[0], device=act_runtime.device),
-            ], dim=0)
-            act_nstep = torch.cat([
-                act_nstep,
-                torch.zeros(act_charge.shape[0] - act_nstep.shape[0], device=act_nstep.device),
-            ])
+        if _need_ext and act_i < coord.shape[0]:
+            _n_add = min(batchsize - act_idx.shape[0], coord.shape[0] - act_i)
+            if _n_add > 0:
+                act_idx = torch.cat([act_idx, idx[act_i:act_i+_n_add]], dim=0)
+                _n1 = act_coord.shape[0]
+                act_coord = torch.cat([act_coord, coord[act_i:act_i+_n_add]], dim=0)
+                act_numbers = torch.cat([act_numbers, numbers[act_i:act_i+_n_add]], dim=0)
+                act_charge = torch.cat([act_charge, charge[act_i:act_i+_n_add]], dim=0)
+                act_runtime = torch.cat([
+                    act_runtime,
+                    torch.zeros(_n_add, device=act_runtime.device),
+                ], dim=0)
+                act_nstep = torch.cat([
+                    act_nstep,
+                    torch.zeros(_n_add, device=act_nstep.device),
+                ], dim=0)
+                act_i += _n_add
+                opt.extend(act_coord.shape[0] - _n1)
 
-            act_i += _n_add
-            opt.extend(act_coord.shape[0] - _n1)
-            istep = 0
-
-        pbar1.update(istep - _prev_istep)
+        if istep <= max_nstep:
+            pbar1.update(1)
 
         if act_coord.numel() == 0:
+            break
+        if act_i >= coord.shape[0] and act_nstep.numel() > 0 and (act_nstep >= max_nstep).all():
             break
 
     pbar.close()
@@ -215,11 +242,13 @@ def group_opt(model, coord, numbers, charge, batchsize=None, fmax=2e-3, max_nste
         res_coord[opt_idx] = opt_coord
         res_energy[opt_idx] = opt_energy
         res_forces[opt_idx] = fmax/1.73205
-    if not w.all():
-        res_coord[act_idx] = act_coord
-        res_energy[act_idx] = e
-        res_forces[act_idx] = f
-        nstep[act_idx] = max_nstep
+    if act_idx.numel() > 0:
+        res_coord[act_idx] = act_coord.detach()
+        if e.shape[0] == act_idx.shape[0]:
+            res_energy[act_idx] = e.detach()
+        if f.shape[0] == act_idx.shape[0]:
+            res_forces[act_idx] = f.detach()
+        nstep[act_idx] = act_nstep.long()
 
     if len(unconverged_idx) > 0:
         opt_coord = torch.cat(unconverged_coord, dim=0)

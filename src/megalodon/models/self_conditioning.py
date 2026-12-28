@@ -43,12 +43,15 @@ class BaseSelfConditioningModule(nn.Module):
         self.modules_dict = nn.ModuleDict()
         self.keys = []
         self.vector_mask = []
+        self.equivariant_vector = []
         self.fuse_softmax = []
         self.clamps = []
 
         for var in variables:
             self.keys.append(var["variable_name"])
             self.vector_mask.append(var["vector"])
+            eq_vec = bool(var.get("equivariant_vector", False))
+            self.equivariant_vector.append(eq_vec)
             self.fuse_softmax.append(var["fuse_softmax"])
             self.clamps.append((var["clamp_min"], var["clamp_max"]))
 
@@ -56,12 +59,17 @@ class BaseSelfConditioningModule(nn.Module):
                 inp, out = 2 * var["inp_dim"], var["inp_dim"]
                 activation = nn.SiLU() if var["fuse_softmax"] else nn.Identity()
                 bias = True
+                out_bias = True
             else:
                 inp, out = 2, 1  # for 3D coordinates
                 activation = nn.Identity()
                 bias = False
+                # Preserve legacy bias=True for v1.0 checkpoint compatibility unless equivariant_vector=True.
+                out_bias = not eq_vec
             self.modules_dict[self.keys[-1]] = nn.Sequential(
-                nn.Linear(inp, var["hidden_dims"], bias=bias), activation, nn.Linear(var["hidden_dims"], out)
+                nn.Linear(inp, var["hidden_dims"], bias=bias),
+                activation,
+                nn.Linear(var["hidden_dims"], out, bias=out_bias),
             )
 
     def forward(self, batch: Dict[str, torch.Tensor], cond_batch: Dict[str, torch.Tensor]):
@@ -76,7 +84,9 @@ class BaseSelfConditioningModule(nn.Module):
             Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]: The updated batch and non-fused features.
         """
         non_fused_variables = {}
-        for key, vec, fuse, clamp in zip(self.keys, self.vector_mask, self.fuse_softmax, self.clamps):
+        for key, vec, eq_vec, fuse, clamp in zip(
+            self.keys, self.vector_mask, self.equivariant_vector, self.fuse_softmax, self.clamps
+        ):
             non_fused_variables[f"{key}_t"] = batch[f"{key}_t"].clone()
             x = batch[f"{key}_t"]
 
@@ -86,7 +96,12 @@ class BaseSelfConditioningModule(nn.Module):
                 x_cond = cond_batch[f"{key}_hat"]
 
             if clamp[0] is not None or clamp[1] is not None:
-                x_cond = torch.clamp(x_cond, min=clamp[0], max=clamp[1])
+                if vec and eq_vec:
+                    max_norm = max(abs(c) for c in clamp if c is not None)
+                    norms = torch.linalg.norm(x_cond, dim=-1, keepdim=True).clamp(min=1e-8)
+                    x_cond = x_cond * (max_norm / norms).clamp(max=1.0)
+                else:
+                    x_cond = torch.clamp(x_cond, min=clamp[0], max=clamp[1])
 
             if not vec:
                 x = torch.cat([x, x_cond], dim=-1)

@@ -21,13 +21,18 @@ from torch_geometric.utils import dense_to_sparse, sort_edge_index
 from megalodon.scatter import scatter_mean
 
 
-def make_graph_fully_connected(edge_index, edge_attr, batch):
-    # Load bond information from the dataloader
+def make_graph_fully_connected(edge_index, edge_attr, batch, *, preserve_stereo_edges=False):
+    # Load bond information from the dataloader.
+    # Legacy v1.x checkpoints expect reduce="min" (physical bonds 1-4 win over stereo 5-8).
+    # Setting preserve_stereo_edges=True (for future v2.x training) uses reduce="max".
     bond_edge_index, bond_edge_attr = sort_edge_index(
         edge_index=edge_index, edge_attr=edge_attr, sort_by_row=False
     )
-    bond_edge_index, bond_edge_attr = coalesce(bond_edge_index, bond_edge_attr,
-                                               reduce="min")
+    bond_edge_index, bond_edge_attr = coalesce(
+        bond_edge_index,
+        bond_edge_attr,
+        reduce="max" if preserve_stereo_edges else "min",
+    )
 
     # Create Fully Connected Graph instead
     edge_index_global = (
@@ -56,12 +61,14 @@ def make_graph_fully_connected(edge_index, edge_attr, batch):
 
 
 class BatchPreProcessor:
-    def __init__(self, 
+    def __init__(self,
                  aug_rotations=False,
-                 scale_coords=1.0):
-        
+                 scale_coords=1.0,
+                 preserve_stereo_edges=False):
+
         self.aug_rotations = aug_rotations
         self.scale_coords = scale_coords
+        self.preserve_stereo_edges = preserve_stereo_edges
 
     def __call__(self, batch):
         """Custom collate function to apply augmentations."""
@@ -81,9 +88,12 @@ class BatchPreProcessor:
         for key in ["charges", "edge_attr", "h"]:
             batch[key] = batch[key].long()
 
-        batch['edge_index'], batch['edge_attr'] = make_graph_fully_connected(edge_index=batch["edge_index"],
-                                                                             edge_attr=batch["edge_attr"],
-                                                                             batch=batch["batch"])
+        batch['edge_index'], batch['edge_attr'] = make_graph_fully_connected(
+            edge_index=batch["edge_index"],
+            edge_attr=batch["edge_attr"],
+            batch=batch["batch"],
+            preserve_stereo_edges=getattr(self, "preserve_stereo_edges", False),
+        )
         batch['x'] = (
                 batch['x'] -
                 scatter_mean(batch['x'], index=batch.batch, dim=0, dim_size=batch_size)[

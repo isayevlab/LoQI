@@ -230,12 +230,18 @@ def main():
     ids = []
     timesteps = args.n_steps
 
+    n_failed = 0
     for batch, coords_list in tqdm(iter_sampled_batches(loaded, loader, steps=timesteps), desc="Sampling"):
-        mols_gen = [write_coords_to_mol(mol, coords) for mol, coords in zip(batch["mol"], coords_list, strict=True)]
-        generated.extend(mols_gen)
-        if not skip_eval:
-            references.extend(batch["mol"])
-        ids.extend([m.GetProp("_Name") if m.HasProp("_Name") else "NA" for m in batch["mol"]])
+        for mol, coords in zip(batch["mol"], coords_list, strict=True):
+            if not np.isfinite(coords).all():
+                n_failed += 1
+                continue
+            generated.append(write_coords_to_mol(mol, coords))
+            if not skip_eval:
+                references.append(mol)
+            ids.append(mol.GetProp("_Name") if mol.HasProp("_Name") else "NA")
+    if n_failed:
+        print(f"Skipped {n_failed} conformers with non-finite coordinates.")
 
     energies = None
     if args.postprocess in {"optimization", "optimization+irmsd"}:
@@ -267,6 +273,8 @@ def main():
             energies = energies[selected_indices]
         print(f"iRMSD unique selection complete: {len(generated)} conformers.")
 
+    output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     if args.output.endswith(".sdf"):
         from rdkit.Chem import SDWriter
 
@@ -301,16 +309,12 @@ def main():
         )
         for gen, ref in zip(generated, references, strict=True):
             if ref.GetNumConformers() == 0:
-                ref.AddConformer(Chem.Conformer(ref.GetNumAtoms()))
-                conf = gen.GetConformer(0)
-                pos = conf.GetPositions()
-                conf.SetPositions(pos)
-                ref.AddConformer(conf)
+                ref.AddConformer(Chem.Conformer(gen.GetConformer(0)), assignId=True)
         results = eval_cb.evaluate_molecules(generated, reference_molecules=references, device=loaded.model.device)
         print("Evaluation Results:")
         print(results)
 
-    print(f"Generated {len(generated)} conformers for {len(set(ids))} unique molecules.")
+    print(f"Generated {len(generated)} conformers for {len(mols)} unique molecules.")
 
 
 if __name__ == "__main__":

@@ -9,17 +9,17 @@ A Streamlit web application for generating and analyzing molecular conformers us
 conda activate loqi
 
 # Run the app
-streamlit run app.py
+streamlit run app/app.py
 ```
 
 ## Input
 
 - **SMILES string**: Molecular structure (defaults to a "good" thalidomide example)
 - **Number of conformers**: 1-20 conformers to generate
-- **Model type**: Diffusion or Flow Matching
+- **Model type**: Flow Matching v1.1.0 (default), Diffusion, or Flow Matching
 - **Sampling steps**:
-  - Diffusion: up to 25
-  - Flow Matching: up to 100
+  - Diffusion: fixed at 25
+  - Flow Matching / Flow Matching v1.1.0: 1-100 (default 25)
 - **Postprocessing mode**:
   - `none`
   - `optimization`
@@ -37,10 +37,8 @@ streamlit run app.py
 ## Requirements
 
 ### Model Files
-- LoQI model checkpoint (`data/loqi.ckpt`)
-- LoQI flow checkpoint (`data/loqi_flow.ckpt`)
+- Checkpoints (`loqi_flow_v1.1.0`, `loqi`, `loqi_flow`) are downloaded and verified automatically via `loqi.registry` (or loaded from `data/` if present locally)
 - AIMNet2 model (`src/megalodon/metrics/aimnet2/cpcm_model/wb97m_cpcms_v2_0.jpt`)
-- ChEMBL3D dataset (`data/chembl3d_stereo/`)
 
 ### Python Packages
 Additional requirements for the app. 

@@ -2,23 +2,7 @@ from typing import Optional, Tuple
 
 from rdkit import Chem
 
-# LoQI-supported element set for SMILES-based conformer generation.
-SUPPORTED_ELEMENTS = {
-    "H",
-    "B",
-    "C",
-    "N",
-    "O",
-    "F",
-    "Si",
-    "P",
-    "S",
-    "Cl",
-    "As",
-    "Br",
-    "I",
-    "Se",
-}
+from megalodon.data.chemistry import MAX_FORMAL_CHARGE, MIN_FORMAL_CHARGE, SUPPORTED_ELEMENTS
 
 
 def _check_mol_compatibility(mol_h: Chem.Mol) -> Optional[str]:
@@ -33,6 +17,12 @@ def _check_mol_compatibility(mol_h: Chem.Mol) -> Optional[str]:
             return (
                 f"Radical electrons are not supported "
                 f"(atom {atom.GetIdx()} {atom.GetSymbol()})."
+            )
+        charge = atom.GetFormalCharge()
+        if charge < MIN_FORMAL_CHARGE or charge > MAX_FORMAL_CHARGE:
+            return (
+                f"Unsupported formal charge {charge:+d} on atom {atom.GetIdx()} ({symbol}). "
+                f"Supported range: [{MIN_FORMAL_CHARGE}, {MAX_FORMAL_CHARGE}]."
             )
     return None
 
