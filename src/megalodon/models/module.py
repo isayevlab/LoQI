@@ -362,9 +362,10 @@ class Graph3DInterpolantModel(pl.LightningModule):
 
     def calculate_loss(self, batch, out, time, stage="train"):
         batch_geo = batch.batch
-        batch_size = batch.num_graphs if hasattr(batch, "num_graphs") else int(batch.batch.max()) + 1
-        # Lightning weights epoch reductions by the number of structures.
-        # Training step logs stay local to avoid synchronizing every update.
+        # Lightning averages both the weighted sum and graph count across ranks.
+        # Integer counts truncate the mean when MiDi shards have unequal sizes.
+        batch_size = float(batch.num_graphs if hasattr(batch, "num_graphs") else int(batch_geo.max()) + 1)
+        # Keep training step logs local. Only epoch means require synchronization.
         log_options = dict(batch_size=batch_size, sync_dist=stage == "val")
         ws_t = self.interpolants[self.global_variable].loss_weight_t(time)
         loss = 0

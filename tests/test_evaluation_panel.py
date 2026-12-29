@@ -1,5 +1,6 @@
 """Controls for partition-independent, capped validation metrics."""
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -49,9 +50,44 @@ def test_panel_limit_uses_global_record_ids_even_with_unsorted_batches():
     module.sample.assert_called_once()
 
 
+def _check_epoch_losses(rank):
+    """Exercise Lightning's actual epoch reducer without starting a second DDP job."""
+    from lightning.pytorch.strategies import DDPStrategy
+    from lightning.pytorch.trainer.connectors.logger_connector.result import _ResultCollection
+    from torch_geometric.data import Batch, Data
+
+    from megalodon.dynamics.utils import InterpolantLossFunction
+    from megalodon.models.module import Graph3DInterpolantModel
+
+    # Rank 0 has one graph with MSE 1. Rank 1 has two graphs with MSE 4.
+    # The pooled mean is 3, unlike the rank mean (2.5) or truncated divisor (4.5).
+    batch = Batch.from_data_list([Data(x=torch.zeros(2, 3)) for _ in range(rank + 1)])
+    output = {"x_hat": torch.full_like(batch.x, rank + 1)}
+    module = SimpleNamespace(
+        global_variable="x", interpolants={"x": SimpleNamespace(loss_weight_t=torch.ones_like)},
+        loss_functions={"x": InterpolantLossFunction()}, use_loss_clamps=False, loss_fn=None,
+    )
+    for stage in ("train", "val"):
+        training = stage == "train"
+        results = _ResultCollection(training=training)
+        reduce = Mock(wraps=DDPStrategy().reduce)
+
+        hook = "training_step" if training else "validation_step"
+        module.log = partial(results.log, hook, on_step=training, on_epoch=not training, sync_dist_fn=reduce)
+        Graph3DInterpolantModel.calculate_loss(module, batch, output, torch.ones(batch.num_graphs), stage)
+        reduce.assert_not_called()
+        if training:
+            assert results.metrics(on_step=True)["log"]["train/loss"].item() == (rank + 1) ** 2
+        metrics = results.metrics(on_step=False)["callback"]
+        assert metrics[f"{stage}/loss_epoch"].item() == pytest.approx(3.0)
+        if not training:
+            assert metrics["val/x_loss"].item() == metrics["val/loss"].item() == pytest.approx(3.0)
+
+
 def _rank_test(rank, path):
     torch.distributed.init_process_group("gloo", init_method=f"file://{path}", rank=rank, world_size=2)
     try:
+        _check_epoch_losses(rank)
         # Model an unevenly sharded panel, then a rank without any observations.
         for left in ([0.0], []):
             callback = ConformerEvaluationCallback(compute_energy_metrics=False)
