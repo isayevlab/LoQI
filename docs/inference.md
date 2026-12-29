@@ -4,7 +4,11 @@
 
 Use `loqi sample` when you have a molecular graph and want new coordinates.
 Use `loqi relax`, `loqi dedup` or `loqi check` when you already have 3D
-coordinates. Run `loqi sample --help` for the full option list.
+coordinates. Run `loqi --help` to list commands and `loqi sample --help`
+to see generation options.
+
+- [Batch input](#batch-input-and-output) · [Selection and checks](#selection-and-quality-checks) · [Output fields](#reading-the-results)
+- [Python API](#python-workflows) · [Checkpoints and caching](#models-and-performance) · [GPU batching](#gpu-batching) · [Terminal interface](#terminal-interface)
 
 ## Molecular inputs
 
@@ -36,21 +40,39 @@ total and records how many were actually written.
 printf 'smiles,name,count\nCCO,ethanol,2\nC[C@H](O)F,fluoroethanol,3\n' > library.csv
 loqi sample -i library.csv --n-confs-col count --seed 42 \
   --topology-check --stereo-check --clash-check --summary-json run.json -o library.sdf.gz
-loqi check -i library.sdf.gz --json
+loqi check -i library.sdf.gz --clash-check --json
+```
+
+For this unfiltered example, compare the requested and written counts.
+
+```python
+import json
+from pathlib import Path
+
+run = json.loads(Path("run.json").read_text())
+if run["n_skipped_inputs"] or run["n_confs_written"] != run["n_confs_requested"]:
+    raise RuntimeError("Incomplete batch. Inspect skipped_inputs and molecules in run.json")
+print(run["n_confs_written"], run["settings"]["engine"])
 ```
 
 | Source | How LoQI reads it |
 | --- | --- |
 | Command line | Quote positional SMILES or repeat `--smiles`. Inline entries precede file entries. |
 | `.smi`, `.smiles` or `-i -` | One SMILES per line followed by an optional name. Blank lines and lines starting with `#` are skipped. |
-| CSV or TSV | Use a header. Set `--smiles-col`, `--name-col` and `--n-confs-col` for custom fields. A blank count falls back to `-n`, which defaults to 10. For delimited stdin, supply `--delimiter` or `--smiles-col`. |
+| CSV or TSV | Use a header. Set `--smiles-col`, `--name-col` and `--n-confs-col` for custom fields. A blank count falls back to `-n`, which defaults to 10. For tabular stdin, pass a column option or `--delimiter`. The default separator for tabular stdin is a comma. Use `--delimiter '\t'` for tabs. |
 | JSON | Supply a list such as `["CCO", {"smiles":"CCN","name":"ethylamine","n_confs":2}]`. |
 | SDF or gzipped SDF | `sample` treats each record as a separate input, including 2D structures. New conformers replace the original coordinates. |
 
-Keep titles on one line and use positive integer counts. Surrounding spaces
-in CSV headers are trimmed. Inspect `n_input_records` and `skipped_inputs` in
-the summary for rejected records and their source rows. A malformed record
-can cause a strict run to return 1 even when some structures were written.
+LoQI trims headers and matches them case-insensitively. It looks for `smiles`,
+`canonical_smiles` or `smi`, falling back to the first column. It looks for
+`name`, `id`, `mol_id`, `chembl_id`, `inchikey` or `title` for names.
+**Specify `--n-confs-col` to read a count column.** Use positive
+integers and keep titles on one line.
+
+`n_input_records` includes rejected records. Check `skipped_inputs` for source
+rows. `n_confs_requested` sums counts for accepted inputs only. When every
+record is rejected, `sample` exits unsuccessfully and the summary contains
+`n_confs_written: 0` and an empty `molecules` list without sampling statistics.
 
 Choose `-o FILE` or `--output-dir DIR`. File extensions select SDF, gzipped SDF,
 XYZ or multi-model PDB. Use SDF to keep bonds, stereochemistry and properties.
@@ -72,13 +94,15 @@ Run these commands on the library above. Relaxation uses the bundled AIMNet2
 ```bash
 loqi relax -i library.sdf.gz --fmax 0.05 --steps 250 -o optimized.sdf
 loqi dedup -i optimized.sdf --rthr 0.125 -o unique.sdf
-loqi check -i unique.sdf --json > checks.json
+loqi check -i unique.sdf --clash-check --json > checks.json
 ```
 
 All three commands require 3D SDF records. They group records by title,
 `loqi_smiles` and isomeric graph, align atom order, and keep custom SDF
 properties with their source conformer. Assign distinct titles to separate
-ensembles of the same species.
+ensembles of the same species. The `relax` and `dedup` writers renumber
+`loqi_conformer_id`, refresh energy annotations and clear previous
+`loqi_*_ok` flags. Run `check` on the final coordinates.
 
 ### Order of operations
 
@@ -100,10 +124,12 @@ loqi sample 'C[C@H](O)CC' -n 6 --relax --irmsd --energy-window 5 \
 3. **Deduplicate.** iRMSD uses a default threshold of 0.125 Å. The first member
    of each cluster survives. Finite energies are considered in ascending order,
    with input order breaking ties. Without energies, input order decides.
-   `dedup --energy-prop FIELD` changes the ranking field and preserves its units.
+   `dedup --energy-prop FIELD` uses a custom ranking field in its original
+   units. Each molecule needs at least one finite value for that field.
 4. **Select.** Relaxed conformers are sorted by increasing energy by default.
    `--energy-window` is in kcal/mol above each molecule's minimum and excludes
-   nonfinite energies. Then `--top-k` caps the count per molecule. Without
+   nonfinite energies. Then `--top-k` caps the count per molecule. Either
+   option forces energy sorting even with `--no-sort-by-energy`. Without
    relaxation, `sample --top-k` keeps the first K and `--energy-window` is unavailable.
 5. **Check.** `--topology-check`, `--stereo-check` and `--clash-check` annotate
    the output. Use `--filter-topology`, `--filter-stereo` or `--filter-clashes`
@@ -130,9 +156,10 @@ bonded pairs. Treat both screens as geometric heuristics.
 - `sample --strict` returns status 1 for invalid inputs, failed samples, skipped
   or failed relaxations, or failed requested checks, including failures removed by filters.
   Output can still be written. The per-molecule counts in `--summary-json`
-  reflect the retained structures. The run totals include `n_confs_requested`,
-  `n_confs_generated`, `n_confs_filtered_qc`, `n_confs_written` and separate
-  `n_relax_converged`, `n_relax_capped`, `n_relax_failed` and `n_relax_skipped`.
+  include `n_confs_generated` before postprocessing and `n_confs_written`
+  after selection. `n_confs_filtered_qc` counts only the final check filters.
+  The run totals split relaxation outcomes into `n_relax_converged`,
+  `n_relax_capped`, `n_relax_failed` and `n_relax_skipped`.
   A step cap alone does not trigger strict failure. The `settings` object records
   effective model settings. Loading, sampling, relaxation and export are timed separately.
 - `loqi check` reports pass counts. Inspect `topology_rate` and `stereo_rate` in
@@ -191,8 +218,11 @@ print(stats.n_relaxed, stats.n_skipped, count)
   a private copy so geometries and energy annotations stay aligned.
 - `check_mol_topology(mol)` returns one **pass** flag per conformer.
   `check_mol_clashes(mol, vdw_scale=0.6)` returns True for a **clash**.
+  Invert those flags before supplying `clash_ok` to `write_conformers`.
   `check_mol_stereochemistry(mol, ref_mol)` returns a stereo-presence flag,
-  per-conformer results and details.
+  per-conformer results and details. For stereo rates, count only details
+  with `has_rs` or `has_ez`. A molecule without scored stereo can return
+  all `True` results.
 
 ## Models and performance
 
@@ -205,7 +235,10 @@ print(stats.n_relaxed, stats.n_skipped, count)
 Use `--model NAME` or `load_model(NAME)`. Implicit configurations always come
 from the package. Use `--config PATH` or `config=PATH` to override a model's
 configuration. Inspect `LoadedModel.config_path` to verify the selected file.
-A corrupt file causes `loqi models --verify` to exit unsuccessfully.
+Use `loqi info` (alias `loqi doctor`) to inspect the environment.
+`loqi models --verify` fails on a corrupt cached file. A missing checkpoint
+has status `not downloaded` and does not cause failure. Before working
+offline, confirm that the model you need has status `verified`.
 
 For the legacy models, enable `--c-chirality` to match carbon-only R/S
 conditioning. Flow models support
@@ -215,7 +248,7 @@ sampler. Compare settings on representative molecules before reducing steps.
 ```bash
 loqi info --json
 loqi download
-loqi models --verify
+loqi models --verify --json
 ```
 
 The [registry](../src/loqi/registry.py) defines the URLs and SHA-256 digests.
@@ -229,7 +262,8 @@ checkpoints, for example `load_model("my-flow.ckpt", config="loqi_flow.yaml")`.
   to force CPU inference. Lower `--batch-atoms` for sampling and
   `--relax-batch-size` for relaxation if memory is tight. The dense sampler
   budgets padded atom pairs, so the atom budget is a reference value at
-  50 atoms per molecule. Its default corresponds to 3,750 atoms at that size.
+  50 atoms per molecule. A dense batch with B conformers padded to N atoms
+  costs B × N² pairs. The default budget is 3,750 × 50 = 187,500 pairs.
   If one padded graph exceeds the budget, increase it only if memory allows.
 - **Precision and compilation.** `--precision auto` uses BF16 where supported
   on CUDA and FP32 on CPU. The BF16 CUDA path uses Triton when available
@@ -252,11 +286,13 @@ checkpoints, for example `load_model("my-flow.ckpt", config="loqi_flow.yaml")`.
 
 ### GPU batching
 
-Use one request for many molecules. For example, these commands use the
-default checkpoint and 25 Euler steps.
+Use one request for many molecules. The CLI example reuses
+[the CSV above](#batch-input-and-output). The Python example runs independently.
+Both use the default checkpoint and 25 Euler steps.
 
 ```bash
-loqi sample -i library.smi -n 4 --throughput --summary-json timings.json -o library.sdf
+loqi sample -i library.csv --n-confs-col count --device cuda --throughput \
+  --summary-json timings.json -o gpu-library.sdf
 ```
 
 ```python
@@ -265,6 +301,7 @@ from loqi import generate_conformers, load_model
 loaded = load_model(device="cuda", throughput=True)
 mols = generate_conformers(["CCO", "C[C@H](O)F", "CC(=O)Oc1ccccc1C(=O)O"],
                            n_conformers=[2, 4, 2], model=loaded, seed=42)
+print(mols[0].GetBoolProp("loqi_throughput"), loaded.get_fast_sampler().graph_stats)
 ```
 
 | Mode | Packing and CUDA graph behavior |
@@ -286,6 +323,11 @@ capture. The option requires the fast sampler and is incompatible with
 `--compile`. CPU inference and unsupported backbones use their usual paths.
 Check `settings.throughput` in the CLI summary or
 `mol.GetBoolProp("loqi_throughput")` in Python for the active mode.
+`settings.engine` identifies the implementation, such as `dense_triton`.
+It does not tell you whether a graph was captured. For the default CUDA
+model above, `graph_stats` counts captures, cache hits and fallbacks. Compare
+`sampling_time_s` separately from `model_load_time_s` in the CLI summary.
+Use repeated calls with the same loaded model to measure warm performance.
 
 Changing batch shapes changes the noise drawn for a fixed seed. Compare
 coordinates with matching layouts, and check stereo, geometry and ensemble
@@ -294,11 +336,14 @@ includes both short mixed requests and large single-batch ensembles.
 
 ## Terminal interface
 
-Start with `loqi tui --smiles 'C[C@H](O)F'` or `loqi tui -i library.smi`.
+Start with `loqi tui --smiles 'C[C@H](O)F'` or load the earlier CSV with
+`loqi tui -i library.csv`.
 Use `loqi tui --classic` to force the Rich interface over SSH.
 
 | Action | Rich | Textual (`tui` extra) |
 | --- | --- | --- |
+| Enter SMILES or load a file | `s` or `f` | Edit the form or start with `-i` |
+| Configure sampling | `c` then enter settings such as `n_confs=4 seed=42` | Edit the controls |
 | Generate | `r` | Ctrl+R |
 | Print the sampling command | `p` | Ctrl+K |
 | Export the last result | `e` and a filename, including `.json` for a summary | Ctrl+S writes `conformers.sdf` |
@@ -306,7 +351,12 @@ Use `loqi tui --classic` to force the Rich interface over SSH.
 
 Textual accepts comma-separated SMILES in the form. Editing the loaded list
 switches to inline molecules. Keep file input unchanged to retain its names
-and JSON per-molecule counts. Use the CLI for custom CSV column mappings.
+and JSON per-molecule counts. The terminal interfaces ignore the `count`
+column in the example CSV. Use `loqi sample --n-confs-col count` to honor it.
+
+Rich accepts `cuda_graphs=true` under `c`. Neither terminal interface nor
+the [browser app](../app/README.md) exposes compact `--throughput` batching
+or clash filters. Use the CLI or Python for those workflows.
 
 Use the Textual molecule selector to browse the whole batch. The log lists
 skipped inputs and relaxation warnings. The printed CLI command includes

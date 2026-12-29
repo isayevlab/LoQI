@@ -55,8 +55,7 @@ potential. The default iRMSD threshold is 0.125 Å.
 - Use **Select Molecule** for batches. Review **Bond lengths** and
   **Strict stereo** for that molecule. N/A means there was no scored
   stereochemistry. Bond lengths are screened within 40% of expected bonded
-  distances. Use `loqi check --clash-check` on the exported SDF to inspect
-  nonbonded contacts. The timing and relaxation statistics cover the run.
+  distances. The timing and relaxation statistics cover the run.
 - **Select Conformer** starts at the lowest-energy structure passing both
   checks when available. The energy differences use the minimum of the
   entire selected molecule's ensemble, even if that structure failed a check.
@@ -68,11 +67,31 @@ potential. The default iRMSD threshold is 0.125 Å.
   export keeps the relative energy and minimum flag from its parent ensemble.
   The viewer numbers conformers from one. SDF `loqi_conformer_id` starts at zero.
 
-## Memory and shared sessions
+To check nonbonded contacts, save the ensemble as `ensemble.sdf` and run
+the following command. Inspect `clash_free_rate` alongside the bond and
+stereo results. The browser does not filter clashes.
 
-Lower **Batch atoms** under **GPU Engine & Performance** for large molecules.
-Zero selects the automatic budget. **Clear Model Cache** clears Streamlit's
-shared in-memory resources. The downloaded checkpoint files remain on disk.
+```bash
+loqi check -i ensemble.sdf --clash-check --json
+```
+
+## GPU settings and shared sessions
+
+Open **GPU Engine & Performance** to change precision or the batch budget.
+With **Fast dense GPU engine** enabled, choose either **CUDA Graphs** for
+repeated shapes or **torch.compile** for compilation. Enabling compilation
+hides the graph option. Leave both off for eager execution. **Batch atoms**
+defaults to zero, which selects the automatic 187,500-pair budget. Lower
+the setting from 3,750 if a batch runs out of memory.
+
+**Gen Throughput** measures conformers generated per second before pruning.
+It includes sampler setup and excludes checkpoint loading and relaxation.
+For [compact batching](../docs/inference.md#gpu-batching), use `--throughput`
+in the CLI or `throughput=True` in Python.
+The browser's CUDA Graphs option uses the standard size buckets.
+
+**Clear Model Cache** clears Streamlit's shared in-memory resources.
+The downloaded checkpoint files remain on disk.
 Sessions share checkpoints and serialize generation and AIMNet2 evaluation
 within a server process. See [model and device settings](../docs/inference.md#models-and-performance)
 for additional options.

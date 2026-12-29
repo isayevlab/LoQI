@@ -79,17 +79,29 @@ settings. A directory passed to `resume` must contain `last.ckpt`.
 [sample_conformers.py](sample_conformers.py) uses the adaptive PyTorch
 Geometric loader. It accepts a registered checkpoint name or a local path.
 Its argument names differ from the CLI, for example `--n_confs` and `--n_steps`.
+For dense GPU inference and compact batching, use the
+[CLI or Python API](../docs/inference.md#gpu-batching).
 
 ```bash
 python scripts/sample_conformers.py --ckpt loqi_flow_v1.1.0 \
   --input 'CCO' --output outputs/ethanol.sdf --n_confs 3 --batch_size 3
 ```
 
-For reference evaluation, supply a trusted 3D SDF with complete hydrogens
-and a matching training config. In this example, place your independent
-reference geometries in `data/references.sdf`. The config must point to
-training statistics under `data.dataset_root/processed`. The bundled
-inference-only configs omit that dataset path.
+### Verify the references first
+
+Supply an uncompressed `data/references.sdf` containing one independent,
+finite 3D geometry per record, including explicit hydrogen positions. Use
+a matching training config with statistics under `data.dataset_root/processed`.
+The bundled inference configs omit that path.
+
+**The research script can score 2D records.** It checks for an RDKit
+conformer, which can also hold a 2D drawing. Run this check first and stop
+if it fails. Review the rates and verify the structures and their provenance
+before running the evaluation.
+
+```bash
+loqi check -i data/references.sdf --clash-check --json
+```
 
 ```bash
 python scripts/sample_conformers.py --ckpt loqi_flow_v1.1.0 \
@@ -97,8 +109,13 @@ python scripts/sample_conformers.py --ckpt loqi_flow_v1.1.0 \
   --output outputs/evaluated.sdf --n_confs 10 --batch_size 10 --eval
 ```
 
-Check the printed evaluation metrics. Keep held-out references separate from
-any data used to select settings. For optimization and iRMSD pruning, add
+Check the exit status **and** look for `Evaluation Results:` and the expected
+metrics in stdout. With a SMILES input, `--eval` can exit successfully after
+generation without computing metrics. The script writes structures before
+loading evaluation statistics, so an SDF can exist after a failed evaluation.
+Keep held-out references separate from any data used to select settings.
+
+For optimization and iRMSD pruning, add
 `--postprocess optimization+irmsd --opt_fmax 0.05 --opt_max_nstep 250 --irmsd_rthr 0.125`.
 The script otherwise takes optimizer settings from the config. The flow
 training config uses 0.002 eV/Å and 3,000 steps, a tighter limit than the CLI.
@@ -138,11 +155,23 @@ relaxation and report hardware, precision, batch size and warm-up policy.
 
 ## Other entry points
 
-- [loqi_inference_shim.py](loqi_inference_shim.py) maintains the JSON batch
-  interface for downstream consumers. It uses seed 0 by default and writes
-  per-InChIKey SDF files plus `loqi_inference_summary.json`.
-- [sample.py](sample.py) runs Megalodon molecule generation with a matching
-  checkpoint, configuration and dataset statistics.
+[loqi_inference_shim.py](loqi_inference_shim.py) accepts a JSON list with a
+unique `inchikey` and a `smiles` string for each molecule. It defaults to
+`loqi_flow_v1.1.0` and seed 0. Use a fresh output directory for each run.
+
+```bash
+mkdir -p outputs
+printf '[{"inchikey":"LFQSCWFLJHTTHZ-UHFFFAOYSA-N","smiles":"CCO"}]\n' > outputs/request.json
+python scripts/loqi_inference_shim.py --input outputs/request.json \
+  --output_dir outputs/shim --n_confs 2
+```
+
+Inspect `ok` and `n_confs_written` in `outputs/shim/loqi_inference_summary.json`.
+Each successful entry gives the path to `<inchikey>.conformers.sdf`. A partial
+run can leave usable files even when the script exits with status 1.
+
+[sample.py](sample.py) runs Megalodon molecule generation with a matching
+checkpoint, configuration and dataset statistics.
 
 ## Validation and checkpoint selection
 
@@ -192,12 +221,14 @@ python scripts/benchmark_inference.py --throughput-panel --repeats 5 \
   --engines bf16-triton graphs throughput --output outputs/throughput.json
 python scripts/benchmark_inference.py --matrix --panels small macrocycles \
   --layouts uniform --counts 1 4 --steps 8 25 --solvers euler heun \
-  --engines fp32-triton bf16-triton graphs --output outputs/subset.json
+  --engines fp32-triton bf16-triton graphs throughput --output outputs/subset.json
 ```
 
 The script limits PyTorch to 9% of the selected GPU's memory by default.
 Use `--memory-fraction` to select a suitable budget. The unrestricted
 `--matrix` sweep includes compilation, large ensembles and multiple solvers.
+To include compact batching in a matrix, list `throughput` explicitly in
+`--engines`. Only `--matrix` and `--throughput-panel` accept `--engines`.
 Check available memory with a small subset first. Add `--relax-steps 250` to
 time a separate AIMNet2 run. Set `--repeats` above the pilot default of three
 before drawing conclusions about tail latency.
@@ -211,8 +242,9 @@ compiler caches for independent cold-start comparisons.
 ### Batched GPU results
 
 `--throughput-panel` tests six fixed workloads. The command above measures
-the installed code. To compare revisions, run this script with each revision's
-`src` on `PYTHONPATH`. Use `--engines bf16-triton graphs` for revisions
+the installed code, one engine at a time. The comparison below used an
+alternating order across revisions. To compare revisions, run this script
+with each revision's `src` on `PYTHONPATH`. Use `--engines bf16-triton graphs` for revisions
 without the [throughput option](../docs/inference.md#gpu-batching).
 
 The table reports **conformers per second** on one shared NVIDIA L40S with
@@ -239,7 +271,8 @@ times were 13.07, 5.72 and 2.61 seconds respectively. GPU contention, kernel
 compilation and graph capture can substantially change timings, especially
 for one-off calls.
 
-Use `batch_shapes` and `coordinates_sha256` to compare matching layouts.
+Read `batch_shapes` as a list of `[conformers, padded atoms]` pairs from
+the first dense call. Use `coordinates_sha256` to compare matching layouts.
 All four unchanged layouts matched reference coordinates exactly on this
 panel. The mixed and diverse layouts changed the seeded noise. Check energy,
 stereo and coverage on your own molecules before adopting a new layout.
