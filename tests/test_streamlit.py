@@ -29,13 +29,16 @@ def test_streamlit_script_and_downloads(monkeypatch):
     app = AppTest.from_file(str(script), default_timeout=30).run()
     assert not app.exception
     assert any(f"LoQI v{__version__}" in block.value for block in app.markdown)
-    app.text_area[0].set_value("CCO")
+    app.text_area[0].set_value("[H:5]OC([H])([H])[H]")
     next(s for s in app.selectbox if s.label == "Postprocessing").select("none")
     next(b for b in app.button if b.label == "Generate Conformers").click()
     app.run()
     assert not app.exception
     assert len(app.dataframe) == 1
     assert len(app.get("download_button")) == 2
+    entry = app.session_state["generated_results"]["molecules"][0]
+    assert entry["name"] == "[H:5]OC([H])([H])[H]"
+    assert entry["smiles"] == "CO"
 
 
 def test_streamlit_effective_solver(monkeypatch):

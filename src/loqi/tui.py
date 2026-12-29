@@ -167,6 +167,7 @@ class MoleculeResult:
     has_stereo: bool
     stereo_ok: list[bool]
     n_failed: int
+    reference_smiles: str | None = None
 
 
 @dataclass
@@ -217,7 +218,7 @@ def execute_pipeline(
         raise ImportError("irmsd is required for deduplication; install with `pip install 'loqi[postprocess]'`.")
 
     valid_mols: list[Chem.Mol] = []
-    valid_smiles: list[str] = []
+    valid_smiles: list[tuple[str, str]] = []
     valid_names: list[str] = []
     counts: list[int] = []
     with legacy_stereo_perception():
@@ -227,15 +228,16 @@ def execute_pipeline(
             try:
                 if record is not None and record.mol is not None:
                     m = prepare_rdkit_molecule(record.mol, add_hs=cfg.add_hs)
+                    reference = smi or Chem.MolToSmiles(m)
                 else:
-                    m, _ = prepare_molecule(smi, add_hs=cfg.add_hs)
+                    m, reference = prepare_molecule(smi, add_hs=cfg.add_hs)
             except ValueError as exc:
                 row = record.source_row if record else idx + 1
                 warn_list.append(f"Skipped row {row} ({name!r}): {exc}")
                 continue
             m.SetProp("_Name", name)
             valid_mols.append(m)
-            valid_smiles.append(smi)
+            valid_smiles.append((smi, reference))
             valid_names.append(name)
             count = record.n_confs if record is not None and record.n_confs is not None else cfg.n_confs
             if count < 1:
@@ -344,7 +346,7 @@ def execute_pipeline(
 
     status("Checking bonded distances and strict stereochemistry...")
     mol_results: list[MoleculeResult] = []
-    for idx, (mol, ref, name, smi, n_fail) in enumerate(
+    for idx, (mol, ref, name, (smi, reference), n_fail) in enumerate(
         zip(mols, ref_mols, valid_names, valid_smiles, failed_counts, strict=True)
     ):
         topo_ok = check_mol_topology(mol)
@@ -355,6 +357,7 @@ def execute_pipeline(
             MoleculeResult(
                 name=name,
                 smiles=smi,
+                reference_smiles=reference,
                 mol=mol,
                 energies=mol_e,
                 energy_stats=estats,
@@ -387,7 +390,7 @@ def _export_result(result: TuiRunResult, output_path: Path) -> int:
         raise ValueError("Export path would overwrite the input file.")
     mols = [m.mol for m in result.molecules]
     names = [m.name for m in result.molecules]
-    smiles = [m.smiles for m in result.molecules]
+    smiles = [m.reference_smiles or m.smiles for m in result.molecules]
     energies = [m.energies for m in result.molecules] if any(m.energies is not None for m in result.molecules) else None
     norm_e = (
         [
@@ -413,6 +416,7 @@ def _export_result(result: TuiRunResult, output_path: Path) -> int:
                 {
                     "name": m.name,
                     "smiles": m.smiles,
+                    "reference_smiles": m.reference_smiles or m.smiles,
                     "n_confs": m.mol.GetNumConformers(),
                     "n_failed": m.n_failed,
                     "min_energy_kcal_mol": m.energy_stats.min_energy,

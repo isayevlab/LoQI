@@ -387,16 +387,16 @@ def main() -> None:
             st.error("Enter at least one SMILES.")
             st.stop()
         valid_mols: list[Chem.Mol] = []
-        valid_smiles: list[str] = []
+        valid_smiles: list[tuple[str, str]] = []
         with legacy_stereo_perception():
             for smi in smiles_lines:
                 try:
-                    m, _ = prepare_molecule(smi, add_hs=True)
+                    m, reference = prepare_molecule(smi, add_hs=True)
                 except ValueError as exc:
                     st.error(f"Skipping {smi!r}: {exc}")
                     continue
                 valid_mols.append(m)
-                valid_smiles.append(smi)
+                valid_smiles.append((smi, reference))
 
         if not valid_mols:
             st.stop()
@@ -472,7 +472,7 @@ def main() -> None:
 
         mol_entries = []
         with st.spinner("Checking bonded distances and stereochemistry..."):
-            for idx, (m, ref, smi) in enumerate(zip(mols, ref_mols, valid_smiles, strict=True)):
+            for idx, (m, ref, (smi, reference)) in enumerate(zip(mols, ref_mols, valid_smiles, strict=True)):
                 topo_ok = check_mol_topology(m)
                 has_stereo, stereo_ok, _ = check_mol_stereochemistry(m, ref, allow_enantiomer_inversion=False)
                 me = energies_per_mol[idx] if energies_per_mol is not None else None
@@ -480,7 +480,7 @@ def main() -> None:
                 mol_entries.append(
                     {
                         "name": smi,
-                        "smiles": smi,
+                        "smiles": reference,
                         "mol": m,
                         "energies": me,
                         "energy_stats": estats,

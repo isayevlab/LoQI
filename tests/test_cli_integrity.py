@@ -79,6 +79,50 @@ def test_stdin_count_column_selects_tabular_input(tmp_path, sampler, monkeypatch
     assert [m.GetProp("_Name") for m in Chem.SDMolSupplier(str(out))] == ["ethanol", "ethanol"]
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_named_smiles_round_trip_uses_validated_reference(tmp_path, sampler, capsys, legacy):
+    from loqi.featurize import legacy_stereo_perception
+
+    inp, out, report = (tmp_path / f"named.{ext}" for ext in ("csv", "sdf", "json"))
+    inp.write_text("smiles,name\nCC/C=C/C pentene,ligand\n")
+    with legacy_stereo_perception(legacy):
+        args = ["sample", "CCO ethanol", "-i", str(inp), "-o", str(out), "-n", "1", "--strict", "--stereo-check"]
+        assert main([*args, "--summary-json", str(report)]) == 0
+        records = list(Chem.SDMolSupplier(str(out), removeHs=False))
+        assert [m.GetProp("_Name") for m in records] == ["CCO ethanol", "ligand"]
+        assert records[0].GetNumAtoms() == 9
+        refs = [m.GetProp("loqi_smiles") for m in records]
+        assert refs == ["CCO", Chem.MolToSmiles(Chem.MolFromSmiles("CC/C=C/C"))]
+        summary = json.loads(report.read_text())["molecules"]
+        assert [row["smiles"] for row in summary] == ["CCO ethanol", "CC/C=C/C pentene"]
+        assert [row["reference_smiles"] for row in summary] == refs
+        assert main(["check", "-i", str(out), "--json"]) == 0
+        check = json.loads(capsys.readouterr().out)
+        assert check["stereo_total"] == 1 and check["stereo_strict_rate"] == 1
+        assert all(row["reference_source"] == "loqi_smiles" for row in check["molecules"])
+        assert Chem.GetUseLegacyStereoPerception() == legacy
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_mapped_hydrogen_reference_survives_sampling_and_sdf_reload(tmp_path, sampler, capsys, legacy):
+    from loqi.featurize import legacy_stereo_perception
+
+    smi = "[H:5]OC([H])([H])[H]"
+    first, second = tmp_path / "mapped.sdf", tmp_path / "resampled.sdf"
+    with legacy_stereo_perception(legacy):
+        for inputs, output in [([smi, "--no-add-hs"], first), (["-i", str(first)], second)]:
+            assert main(["sample", *inputs, "-n", "1", "-o", str(output), "--strict", "--stereo-check"]) == 0
+            (mol,) = Chem.SDMolSupplier(str(output), removeHs=False)
+            assert mol.GetNumAtoms() == 6
+            assert [a.GetSymbol() for a in mol.GetAtoms() if a.GetAtomMapNum() == 5] == ["H"]
+            assert "[H:5]" in mol.GetProp("loqi_smiles")
+            for override in ([], ["--ref-smiles", smi]):
+                assert main(["check", "-i", str(output), "--json", *override]) == 0
+                result = json.loads(capsys.readouterr().out)
+                assert result["n_conformers"] == 1 and result["stereo_total"] == 0
+        assert Chem.GetUseLegacyStereoPerception() == legacy
+
+
 def test_json_accounting_and_invalid_titles(tmp_path, sampler):
     inp, out, report = (tmp_path / name for name in ("input.json", "sample.xyz", "summary.json"))
     items = [None, [], 42, {"smiles": "CCO", "name": "line\nbreak"}]

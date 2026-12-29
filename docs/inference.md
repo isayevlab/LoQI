@@ -118,9 +118,11 @@ bonded pairs. Treat both screens as geometric heuristics.
 ### Reading the results
 
 - `loqi_model`, `loqi_smiles` and `loqi_conformer_id` identify the model,
-  reference and conformer in a sampled SDF. `loqi_topology_ok`,
-  `loqi_stereo_ok` and `loqi_clash_ok` record the requested checks. Unscored
-  stereo has no SDF flag.
+  reference and conformer in a sampled SDF. For SMILES inputs,
+  `--summary-json` keeps the input text in `smiles` and reports the validated
+  graph in `reference_smiles`. This reference matches the SDF's `loqi_smiles`.
+  `loqi_topology_ok`, `loqi_stereo_ok` and `loqi_clash_ok` record the requested
+  checks. Unscored stereo has no SDF flag.
 - `Energy_kcal_mol` is the AIMNet2 energy. `Relative_Energy_kcal_mol` and
   `Is_Lowest_Energy` use the lowest finite energy in each output ensemble.
   Compare conformers of the same molecular species. A relative energy of zero

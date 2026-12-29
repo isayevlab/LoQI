@@ -292,6 +292,20 @@ def test_file_identity_counts_and_manual_replay(tmp_path, monkeypatch):
     assert not cfg.smiles_list
 
 
+def test_export_separates_input_text_from_stereo_reference(tmp_path, monkeypatch):
+    from loqi import tui
+
+    model = types.SimpleNamespace(name="test", is_flow_model=True, device="cpu")
+    monkeypatch.setattr(tui, "load_model", lambda *a, **kw: model)
+    monkeypatch.setattr(tui, "generate_conformers", lambda *a, **kw: [_embed("CCO", 1)])
+    cfg = TuiConfig(smiles_list=["OCC ethanol"], n_confs=1, relax=False, irmsd=False)
+    result = tui.execute_pipeline(cfg)
+    assert result.molecules[0].smiles == "OCC ethanol"
+    output = tmp_path / "ethanol.sdf"
+    tui._export_result(result, output)
+    assert Chem.SDMolSupplier(str(output))[0].GetProp("loqi_smiles") == "CCO"
+
+
 def test_textual_keeps_running_request_isolated(monkeypatch):
     import asyncio
     from threading import Event

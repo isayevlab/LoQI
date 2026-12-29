@@ -713,7 +713,7 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
             _print_err("warning: --solver heun only applies to the fast engine with flow-matching models.")
 
     valid_mols: list[Chem.Mol] = []
-    valid_smiles: list[str] = []
+    reference_smiles: list[str] = []
     valid_names: list[str] = []
     valid_nconfs: list[int] = []
     skipped: list[dict[str, Any]] = []
@@ -727,8 +727,10 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
                     raise ValueError(rec.error)
                 if rec.mol is not None:
                     mol_ok = prepare_rdkit_molecule(rec.mol, add_hs=args.add_hs)
+                    reference = rec.smiles or Chem.MolToSmiles(mol_ok)
                 else:
-                    mol_ok, _ = prepare_molecule(rec.smiles, add_hs=args.add_hs)
+                    # RDKit accepts trailing names. Store only the validated graph as a stereo reference.
+                    mol_ok, reference = prepare_molecule(rec.smiles, add_hs=args.add_hs)
             except ValueError as exc:
                 _print_err(f"skipping row {rec.source_row} ({rec.name!r}): {exc}")
                 skipped.append({**info, "reason": str(exc)})
@@ -742,10 +744,10 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
                 return 2
             mol_ok.SetProp("_Name", rec.name)
             valid_mols.append(mol_ok)
-            valid_smiles.append(rec.smiles or rec.name)
+            reference_smiles.append(reference)
             valid_names.append(rec.name)
             valid_nconfs.append(count)
-            accepted.append({**info, "n_confs_requested": count})
+            accepted.append({**info, "smiles": rec.smiles, "n_confs_requested": count})
 
     accounting = {
         "version": __version__,
@@ -968,7 +970,7 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
                 out_file,
                 fmt=args.format,
                 names=[valid_names[idx]],
-                smiles=[valid_smiles[idx]],
+                smiles=[reference_smiles[idx]],
                 model_name=model_name,
                 energies=[energies_per_mol[idx]] if energies_per_mol is not None else None,
                 topology_ok=[topo_per_mol[idx]] if topo_per_mol is not None else None,
@@ -982,7 +984,7 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
             args.output,
             fmt=args.format,
             names=valid_names,
-            smiles=valid_smiles,
+            smiles=reference_smiles,
             model_name=model_name,
             energies=energies_per_mol,
             topology_ok=topo_per_mol,
@@ -1003,7 +1005,7 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
                 **accepted[idx],
                 "n_confs_generated": generated_counts[idx],
                 "n_confs_filtered_qc": filtered_counts[idx],
-                "smiles": valid_smiles[idx],
+                "reference_smiles": reference_smiles[idx],
                 "n_confs_written": mol.GetNumConformers(),
                 "n_failed": mol.GetIntProp("loqi_failed") if mol.HasProp("loqi_failed") else 0,
             }
@@ -1194,6 +1196,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     ref_override = None
     parser = Chem.SmilesParserParams()
     parser.parseName = False
+    parser.removeHs = False  # Preserve explicit H atom maps when matching the reference.
     if args.ref_smiles is not None:
         with legacy_stereo_perception():
             ref_override = Chem.MolFromSmiles(args.ref_smiles, parser)

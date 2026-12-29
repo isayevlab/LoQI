@@ -264,6 +264,9 @@ def load_input_records(
         else:
             suppl = Chem.SDMolSupplier(str(path), removeHs=False, sanitize=False)
             raw_mols = list(suppl)
+        # The checker can restore implicit H, but it cannot recover discarded atom maps.
+        remove_hs = Chem.RemoveHsParameters()
+        remove_hs.removeMapped = False
         for idx, mol in enumerate(raw_mols):
             if mol is None:
                 records.append(InputRecord("", f"sdf_entry_{idx}", source_row=idx + 1, error="Unreadable SDF record."))
@@ -272,7 +275,7 @@ def load_input_records(
             name = mol_copy.GetProp("_Name").strip() if mol_copy.HasProp("_Name") else ""
             try:
                 Chem.SanitizeMol(mol_copy)
-                smi = Chem.MolToSmiles(Chem.RemoveHs(mol_copy), canonical=True, isomericSmiles=True)
+                smi = Chem.MolToSmiles(Chem.RemoveHs(mol_copy, remove_hs), canonical=True, isomericSmiles=True)
             except Exception:
                 smi = ""
             if not name:
