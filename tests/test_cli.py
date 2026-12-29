@@ -321,7 +321,8 @@ def test_sample_mocked_full_pipeline_energy_ordered_irmsd_and_formats(monkeypatc
     assert written[0].GetProp("Relative_Energy_kcal_mol") == "0.0000"
     assert written[0].GetProp("Is_Lowest_Energy") == "True"
     assert written[0].HasProp("loqi_topology_ok")
-    assert written[0].HasProp("loqi_stereo_ok")
+    assert not written[0].HasProp("loqi_stereo_ok")
+    assert written[2].HasProp("loqi_stereo_ok")
 
     summary = json.loads(summary_json.read_text())
     assert summary["n_molecules"] == 2

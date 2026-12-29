@@ -14,120 +14,124 @@
 # limitations under the License.
 
 
-from collections.abc import Mapping, Sequence
-from typing import List, Optional, Union
+"""Lossless size-aware batching for LoQI training and evaluation."""
+
+import logging
 
 import torch
-import torch.utils.data
-from torch.utils.data.dataloader import default_collate
-from torch_geometric.data import Batch, Dataset
-from torch_geometric.data.data import BaseData
+from torch.utils.data import BatchSampler, DistributedSampler, RandomSampler, SequentialSampler
+from torch_geometric.loader import DataLoader
 
-from megalodon.data.adaptive_dataloader import effective_batch_size
+from megalodon.data.size_sampler import SizeTailSampler, graph_sizes
 
 
-class AdaptiveCollater:
-    def __init__(self, follow_batch, exclude_keys, batch_size, reference_size):
-        """Copypaste from pyg.loader.Collater + small changes"""
-        self.follow_batch = follow_batch
-        self.exclude_keys = exclude_keys
-        self.reference_bs = batch_size
-        self.reference_size = reference_size
+class MiDiBatchSampler(BatchSampler):
+    """Budget pairs before fetching samples. Partition complete batches exactly once.
 
-    def __call__(self, batch):
-        elem = batch[0]
-        if isinstance(elem, BaseData):
-            to_keep = []
-            graph_sizes = []
-
-            for e in batch:
-                e: BaseData
-                graph_sizes.append(e.num_nodes)
-
-            m = len(graph_sizes)
-            graph_sizes = torch.Tensor(graph_sizes)
-            srted, argsort = torch.sort(graph_sizes)
-            # random = m // 2 # torch.randint(0, m, size=(1, 1)).item()
-            random = torch.randint(0, m, size=(1, 1)).item()
-            max_size = min(srted.max().item(), srted[random].item() + 5)
-            max_size = max(max_size, 9)  # The batch sizes may be huge if the graphs happen to be tiny
-
-            ebs = effective_batch_size(max_size, self.reference_bs, reference_size=self.reference_size)
-
-            max_index = torch.nonzero(srted <= max_size).max().item()
-            min_index = max(0, max_index - ebs)
-            indices_to_keep = set(argsort[min_index : max_index + 1].tolist())
-            if max_index < ebs:
-                for index in range(max_index + 1, m):
-                    # Check if we could add the graph to the list
-                    size = srted[index].item()
-                    potential_ebs = effective_batch_size(size, self.reference_bs, reference_size=self.reference_size)
-                    if len(indices_to_keep) < potential_ebs:
-                        indices_to_keep.add(argsort[index].item())
-
-            for i, e in enumerate(batch):
-                e: BaseData
-                if i in indices_to_keep:
-                    to_keep.append(e)
-
-            new_batch = Batch.from_data_list(to_keep, self.follow_batch, self.exclude_keys)
-            return new_batch
-
-        elif True:
-            # early exit
-            raise NotImplementedError("Only supporting BaseData for now")
-
-
-
-
-class MiDiDataloader(torch.utils.data.DataLoader):
-    r"""A data loader which merges data objects from a
-    :class:`torch_geometric.data.Dataset` into mini-batches, each minibatch being a bucket with num_nodes < some threshold,
-    except the last which holds the overflow-graphs. Apart from the bucketing, identical to torch_geometric.loader.DataLoader
-    Default bucket_thresholds is [30,50,90], yielding 4 buckets
-    Data objects can be either of type :class:`~torch_geometric.data.Data` or
-    :class:`~torch_geometric.data.HeteroData`.
-
-    Args:
-        dataset (Dataset): The dataset from which to load the data.
-        batch_size (int, optional): How many samples per batch to load.
-            (default: :obj:`1`)
-        shuffle (bool, optional): If set to :obj:`True`, the data will be
-            reshuffled at every epoch. (default: :obj:`False`)
-        follow_batch (List[str], optional): Creates assignment batch
-            vectors for each key in the list. (default: :obj:`None`)
-        exclude_keys (List[str], optional): Will exclude each key in the
-            list. (default: :obj:`None`)
-        **kwargs (optional): Additional arguments of
-            :class:`torch.utils.data.DataLoader`.
+    Training shuffles records within groups of equal capacity, then shuffles
+    batches. The batch count is stable across epochs. Evaluation preserves
+    dataset order and includes the final partial batch, without rank padding.
     """
 
-    def __init__(
-        self,
-        dataset: Union[Dataset, List[BaseData]],
-        batch_size: int = 1,
-        reference_size: int = 20,
-        shuffle: bool = False,
-        follow_batch: Optional[List[str]] = None,
-        exclude_keys: Optional[List[str]] = None,
-        **kwargs,
-    ):
-        if "collate_fn" in kwargs:
-            del kwargs["collate_fn"]
+    def __init__(self, sampler, batch_size, drop_last=False, *, reference_size=20, is_train=False):
+        if drop_last or getattr(sampler, "drop_last", False):
+            raise ValueError("MiDi requires drop_last=False for complete record coverage")
+        super().__init__(sampler, batch_size, drop_last=False)
+        if reference_size < 1:
+            raise ValueError("reference_size must be positive")
+        if isinstance(sampler, DistributedSampler):
+            dataset = sampler.dataset
+            self.world, self.rank = sampler.num_replicas, sampler.rank
+        elif isinstance(sampler, (RandomSampler, SequentialSampler)):
+            # Lightning rewraps predict loaders with a sequential sampler.
+            dataset = sampler.data_source
+            self.world, self.rank = 1, 0
+            if torch.distributed.is_initialized():
+                self.world, self.rank = torch.distributed.get_world_size(), torch.distributed.get_rank()
+        else:
+            raise TypeError("MiDi requires a sequential, random, distributed or size-tail sampler")
+        if not is_train and 0 < len(dataset) < self.world:
+            raise ValueError("MiDi evaluation requires at least one record per rank. Use fewer devices.")
+        self.shuffle = getattr(sampler, "shuffle", isinstance(sampler, RandomSampler))
+        sizes = graph_sizes(dataset)
+        indices = sampler.expanded_indices if isinstance(sampler, SizeTailSampler) else torch.arange(len(dataset))
+        if (sizes <= 0).any():
+            raise ValueError("Cannot batch a graph without atoms")
+        capacity = (batch_size * reference_size**2 // sizes[indices].square()).clamp_(1, batch_size)
+        self.groups = []
+        self.ranges = []
+        if self.shuffle:
+            capacities, order = capacity.sort()
+            indices = indices[order]
+            widths, counts = capacities.unique_consecutive(return_counts=True)
+            start = 0
+            for width, count in zip(widths.tolist(), counts.tolist()):
+                stop = start + count
+                self.groups.append((start, stop))
+                self.ranges.extend((i, min(i + width, stop)) for i in range(start, stop, width))
+                start = stop
+        else:
+            start = 0
+            width = batch_size
+            for index, limit in enumerate(capacity.tolist()):
+                if index - start >= min(width, limit):
+                    self.ranges.append((start, index))
+                    start, width = index, batch_size
+                width = min(width, limit)
+            if start < len(indices):
+                self.ranges.append((start, len(indices)))
+        self.indices = indices
 
-        # Save for PyTorch Lightning:
-        self.follow_batch = follow_batch
-        self.exclude_keys = exclude_keys
+        # Equalize optimizer step counts by splitting batches, not dropping
+        # records. Only all-singleton training can require duplicate padding.
+        while len(self.ranges) % self.world:
+            longest = max(range(len(self.ranges)), key=lambda i: self.ranges[i][1] - self.ranges[i][0])
+            start, stop = self.ranges[longest]
+            if stop - start == 1:
+                if is_train:
+                    missing = (-len(self.ranges)) % self.world
+                    repeated = [self.ranges[i % len(self.ranges)] for i in range(missing)]
+                    self.ranges.extend(repeated)
+                break
+            mid = (start + stop) // 2
+            self.ranges[longest:longest + 1] = [(start, mid), (mid, stop)]
+        logging.info("MiDi global records=%d batches=%d padding=%d ranks=%d",
+                     len(indices), len(self.ranges), sum(b - a for a, b in self.ranges) - len(indices), self.world)
 
-        super().__init__(
-            dataset,
-            batch_size,
-            shuffle=shuffle,
-            collate_fn=AdaptiveCollater(
-                follow_batch,
-                exclude_keys,
-                batch_size,
-                reference_size=reference_size,
-            ),
-            **kwargs,
-        )
+    def __len__(self):
+        return len(range(self.rank, len(self.ranges), self.world))
+
+    def __iter__(self):
+        indices = self.indices
+        order = range(len(self.ranges))
+        if self.shuffle:
+            generator = getattr(self.sampler, "generator", None)
+            if isinstance(self.sampler, DistributedSampler):
+                generator = torch.Generator().manual_seed(self.sampler.seed + self.sampler.epoch)
+            indices = self.indices.clone()
+            for start, stop in self.groups:
+                permutation = torch.randperm(stop - start, generator=generator)
+                indices[start:stop] = self.indices[start:stop][permutation]
+            order = torch.randperm(len(self.ranges), generator=generator).tolist()
+        for position in order[self.rank::self.world]:
+            start, stop = self.ranges[position]
+            yield indices[start:stop].tolist()
+
+
+class MiDiDataloader(DataLoader):
+    """PyG loader with a quadratic size budget and no collate-time filtering."""
+
+    def __init__(self, dataset, batch_size=1, reference_size=20, shuffle=False,
+                 follow_batch=None, exclude_keys=None, sampler=None, is_train=False,
+                 batch_sampler=None, drop_last=False, **kwargs):
+        if batch_sampler is None:
+            if sampler is None:
+                if torch.distributed.is_initialized():
+                    sampler = DistributedSampler(dataset, shuffle=shuffle)
+                else:
+                    sampler = RandomSampler(dataset) if shuffle else SequentialSampler(dataset)
+            batch_sampler = MiDiBatchSampler(
+                sampler, batch_size, drop_last, reference_size=reference_size, is_train=is_train,
+            )
+        super().__init__(dataset, batch_sampler=batch_sampler, follow_batch=follow_batch,
+                         exclude_keys=exclude_keys, **kwargs)

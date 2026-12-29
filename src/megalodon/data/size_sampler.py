@@ -10,12 +10,27 @@ from torch.utils.data import DistributedSampler
 from torch_geometric.data import InMemoryDataset
 
 
+def graph_sizes(dataset) -> torch.Tensor:
+    # Iterating a PyG InMemoryDataset reconstructs and caches every graph.
+    # The collated node offsets already contain exactly the needed sizes.
+    if isinstance(dataset, InMemoryDataset) and dataset.transform is None:
+        if dataset.slices is not None and "x" in dataset.slices:
+            sizes = dataset.slices["x"].diff().to(dtype=torch.long, device="cpu")
+            if dataset._indices is not None:
+                sizes = sizes[torch.as_tensor(list(dataset.indices()), dtype=torch.long)]
+        else:
+            sizes = torch.tensor([int(data.num_nodes) for data in dataset], dtype=torch.long)
+    else:
+        sizes = torch.tensor([int(data.num_nodes) for data in dataset], dtype=torch.long)
+    return sizes
+
+
 class SizeTailSampler(DistributedSampler):
     """Repeat tiny, small and large molecules by exact integer factors.
 
     Unlike weighted sampling with replacement, every ordinary molecule appears
     once per epoch and every tail molecule appears its requested number of
-    times before distributed padding and MiDi's adaptive batch selection.
+    times before distributed padding. MiDi partitions whole batches after weighting.
     Subclassing DistributedSampler prevents Lightning from sharding it twice.
     Validation and test loaders should not use this sampler.
     When configured, the tiny tier overrides the small tier's factor.
@@ -69,17 +84,7 @@ class SizeTailSampler(DistributedSampler):
         self.rank = rank
         self.drop_last = drop_last
 
-        # Iterating a PyG InMemoryDataset reconstructs and caches every graph.
-        # The collated node offsets already contain exactly the needed sizes.
-        if isinstance(dataset, InMemoryDataset) and dataset.transform is None:
-            if dataset.slices is not None and "x" in dataset.slices:
-                sizes = dataset.slices["x"].diff().to(dtype=torch.long, device="cpu")
-                if dataset._indices is not None:
-                    sizes = sizes[torch.as_tensor(list(dataset.indices()), dtype=torch.long)]
-            else:
-                sizes = torch.tensor([int(data.num_nodes) for data in dataset])
-        else:
-            sizes = torch.tensor([int(data.num_nodes) for data in dataset])
+        sizes = graph_sizes(dataset)
         factors = torch.ones(len(sizes), dtype=torch.long)
         factors[sizes <= small_max_nodes] = small_factor
         # The tiny tier overrides the small factor; it does not multiply it.

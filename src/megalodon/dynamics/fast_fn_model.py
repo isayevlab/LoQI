@@ -113,18 +113,20 @@ def _xegnnk_agg_op(
     out = torch.empty_like(pos_c)
     block_k = 64 if K >= 64 else 32
     grid = (B, N, triton.cdiv(K, block_k))
-    _xegnnk_agg_kernel[grid](
-        pos_c,
-        w_rad_c,
-        w_cross_c,
-        n_nodes_i32,
-        out,
-        clamp_val=float(clamp_val),
-        use_cross=bool(use_cross),
-        N=N,
-        K=K,
-        BLOCK_K=block_k,
-    )
+    # Triton selects the launch stream from the current device.
+    with torch.cuda.device(pos.device):
+        _xegnnk_agg_kernel[grid](
+            pos_c,
+            w_rad_c,
+            w_cross_c,
+            n_nodes_i32,
+            out,
+            clamp_val=float(clamp_val),
+            use_cross=bool(use_cross),
+            N=N,
+            K=K,
+            BLOCK_K=block_k,
+        )
     return out
 
 
@@ -178,16 +180,11 @@ def resolve_precision(precision: str, device: torch.device) -> torch.dtype:
     p = str(precision).lower()
     if p == "fp32":
         return torch.float32
-    if p == "bf16":
-        if device.type == "cuda" and not torch.cuda.is_bf16_supported():
-            return torch.float32
-        return torch.bfloat16
-    if p == "auto":
-        if device.type == "cuda":
-            major, _ = torch.cuda.get_device_capability(device)
-            if major >= 8 and torch.cuda.is_bf16_supported():
-                return torch.bfloat16
-        return torch.float32
+    if p in {"bf16", "auto"}:
+        if device.type != "cuda":
+            return torch.bfloat16 if p == "bf16" else torch.float32
+        with torch.cuda.device(device):
+            return torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float32
     raise ValueError(f"Unsupported precision {precision!r}; choose 'auto', 'bf16', or 'fp32'.")
 
 
@@ -261,27 +258,30 @@ class FastDenseMegaFNV3Conf(nn.Module):
             self.register_buffer(f"_egnn_wte_{idx}", wte, persistent=False)
             self._egnn_splits.append((wt, ws, wed, wte, pm0.bias, egnn.phi_message.layers[1:]))
 
-            # Keep LayerNorm weights in FP32 for numerical stability.
+            # Read the source weights directly. Casting model_copy back to FP32
+            # would preserve the rounding error from the BF16 conversion.
+            source_dit = orig_model.dit_layers[idx]
+            source_egnn = orig_model.egnn_layers[idx]
             ln_dict = {}
             for name, ln in [
-                ("norm1", dit.norm1),
-                ("norm1_edge", dit.norm1_edge),
-                ("norm_q", dit.norm_q),
-                ("norm_k", dit.norm_k),
-                ("norm2", dit.norm2),
-                ("ffn_norm", dit.ffn_norm),
-                ("norm2_edge", dit.norm2_edge),
-                ("ffn_norm_edge", dit.ffn_norm_edge),
-                ("h_norm", egnn.h_norm),
+                ("norm1", source_dit.norm1),
+                ("norm1_edge", source_dit.norm1_edge),
+                ("norm_q", source_dit.norm_q),
+                ("norm_k", source_dit.norm_k),
+                ("norm2", source_dit.norm2),
+                ("ffn_norm", source_dit.ffn_norm),
+                ("norm2_edge", source_dit.norm2_edge),
+                ("ffn_norm_edge", source_dit.ffn_norm_edge),
+                ("h_norm", source_egnn.h_norm),
             ]:
-                w32 = ln.weight.detach().float() if ln.weight is not None else None
-                b32 = ln.bias.detach().float() if ln.bias is not None else None
+                w32 = ln.weight.detach().to(dtype=torch.float32, copy=True) if ln.weight is not None else None
+                b32 = ln.bias.detach().to(dtype=torch.float32, copy=True) if ln.bias is not None else None
                 if w32 is not None:
                     self.register_buffer(f"_ln_{idx}_{name}_w", w32, persistent=False)
                 if b32 is not None:
                     self.register_buffer(f"_ln_{idx}_{name}_b", b32, persistent=False)
                 ln_dict[name] = (w32, b32, float(ln.eps))
-            x_w32 = egnn.x_norm.weight.detach().float()
+            x_w32 = source_egnn.x_norm.weight.detach().to(dtype=torch.float32, copy=True)
             self.register_buffer(f"_xnorm_{idx}_w", x_w32, persistent=False)
             ln_dict["x_norm"] = (x_w32, None, float(egnn.x_norm.eps))
             self._ln_params.append(ln_dict)
@@ -419,7 +419,9 @@ class FastDenseMegaFNV3Conf(nn.Module):
             es_msa, esc_msa, eg_msa, es_mlp, esc_mlp, eg_mlp = (
                 dit.adaLN_edge_modulation(te_e).unsqueeze(1).unsqueeze(1).chunk(6, dim=-1)
             )
-            x_norm = (self._ln_nodes(H, *lns["norm1"], node_mask_f, inv_node_elems) * (1 + sc_msa) + s_msa) * node_mask_b
+            x_norm = (
+                self._ln_nodes(H, *lns["norm1"], node_mask_f, inv_node_elems) * (1 + sc_msa) + s_msa
+            ) * node_mask_b
             e_norm = (
                 self._ln_edges(edge_attr, *lns["norm1_edge"], pair_mask_f, inv_edge_elems) * (1 + esc_msa) + es_msa
             ) * pair_mask_b

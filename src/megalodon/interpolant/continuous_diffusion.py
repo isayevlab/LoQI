@@ -176,7 +176,7 @@ class ContinuousDiffusionInterpolant(Interpolant):
 
     def prior(self, batch, shape, device, x1=None):
         if self.prior_type == "gaussian" or self.prior_type == "normal":
-            x0 = torch.randn(shape).to(device)
+            x0 = torch.randn(shape, dtype=torch.float32).to(device)
             if self.com_free:
                 x0 = x0 - scatter_mean(x0, batch, dim=0)[batch]
         else:

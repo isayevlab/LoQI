@@ -45,9 +45,10 @@ class Graph3DInterpolantModel(pl.LightningModule):
             ema=True,
             loss_fn=None,
             batch_preprocessor=None,
+            inference_dtype=None,
     ):
         super(Graph3DInterpolantModel, self).__init__()
-        self.save_hyperparameters()
+        self.save_hyperparameters(ignore=["inference_dtype"])
         self.optimizer_params = optimizer_params
         self.lr_scheduler_params = lr_scheduler_params
         self.dynamics_params = dynamics_params
@@ -73,6 +74,11 @@ class Graph3DInterpolantModel(pl.LightningModule):
             self.loss_fn = loss_fn
 
         self.batch_preprocessor = batch_preprocessor
+        if inference_dtype is not None:
+            # Lightning copies checkpoint values into these tensors after
+            # construction. Cast before loading to avoid rounding the weights
+            # to a caller's lower-precision default dtype.
+            self.to(dtype=inference_dtype)
 
     def configure_self_cond(self, self_cond_params):
         self_cond_params = OmegaConf.to_container(self_cond_params, resolve=True)
@@ -356,7 +362,11 @@ class Graph3DInterpolantModel(pl.LightningModule):
 
     def calculate_loss(self, batch, out, time, stage="train"):
         batch_geo = batch.batch
-        batch_size = int(batch.batch.max()) + 1
+        # Lightning averages both the weighted sum and graph count across ranks.
+        # Integer counts truncate the mean when MiDi shards have unequal sizes.
+        batch_size = float(batch.num_graphs if hasattr(batch, "num_graphs") else int(batch_geo.max()) + 1)
+        # Keep training step logs local. Only epoch means require synchronization.
+        log_options = dict(batch_size=batch_size, sync_dist=stage == "val")
         ws_t = self.interpolants[self.global_variable].loss_weight_t(time)
         loss = 0
         predictions = {}
@@ -397,7 +407,7 @@ class Graph3DInterpolantModel(pl.LightningModule):
                         batch_geo, out[f'{key}_logits'], true_data, batch_weight=ws_t, level=level
                     )
 
-            self.log(f"{stage}/{key}_loss", sub_loss, batch_size=batch_size, prog_bar=True)
+            self.log(f"{stage}/{key}_loss", sub_loss, prog_bar=True, **log_options)
             loss = loss + sub_loss
 
             if loss_fn.use_distance in ["single", "triple"]:
@@ -409,18 +419,17 @@ class Graph3DInterpolantModel(pl.LightningModule):
                     batch_geo, out[f'{key}_hat'], batch[f'{key}'], z_hat, time=time
                 )
                 distance_loss = distance_loss_tp + distance_loss_tz + distance_loss_pz
-                self.log(f"{stage}/distance_loss", distance_loss, batch_size=batch_size)
-                self.log(f"{stage}/distance_loss_tp", distance_loss_tp, batch_size=batch_size)
-                self.log(f"{stage}/distance_loss_tz", distance_loss_tz, batch_size=batch_size)
-                self.log(f"{stage}/distance_loss_pz", distance_loss_pz, batch_size=batch_size)
+                self.log(f"{stage}/distance_loss", distance_loss, **log_options)
+                self.log(f"{stage}/distance_loss_tp", distance_loss_tp, **log_options)
+                self.log(f"{stage}/distance_loss_tz", distance_loss_tz, **log_options)
+                self.log(f"{stage}/distance_loss_pz", distance_loss_pz, **log_options)
                 loss = loss + loss_fn.distance_scale * distance_loss
         if self.loss_fn is not None:
             add_loss = self.loss_fn(batch, out, time, ws_t, stage=stage)
             loss += add_loss
-            self.log(f"{stage}/additional_loss_term", add_loss, batch_size=batch_size,
-                     prog_bar=True)
-        self.log(f"{stage}/loss", loss, batch_size=batch_size)
-        self.log(f"{stage}/loss_epoch", loss, batch_size=batch_size, on_step=False, on_epoch=True)
+            self.log(f"{stage}/additional_loss_term", add_loss, prog_bar=True, **log_options)
+        self.log(f"{stage}/loss", loss, **log_options)
+        self.log(f"{stage}/loss_epoch", loss, batch_size=batch_size, on_step=False, on_epoch=True, sync_dist=True)
         return loss, predictions
 
     def forward(self, batch, time):
@@ -505,11 +514,11 @@ class Graph3DInterpolantModel(pl.LightningModule):
         if time_type == "continuous":
             if time_discretization == "linear":
                 timeline = torch.linspace(
-                    self.interpolant_params.min_t, 1, timesteps + 1
+                    self.interpolant_params.min_t, 1, timesteps + 1, dtype=torch.float32
                 ).tolist()  # [0, 1.0] timestpes + 1
             elif time_discretization == "log":
                 timeline = (
-                    (1 - torch.logspace(-2, 0, timesteps + 1)).flip(dims=[0]).tolist()
+                    (1 - torch.logspace(-2, 0, timesteps + 1, dtype=torch.float32)).flip(dims=[0]).tolist()
                 )  # [0, 0.99] #timestpes + 1
             # timeline = torch.logspace(-2, 0, timesteps + 1) #[0.01, 1.0]
             DT = [t1 - t0 for t0, t1 in zip(timeline[:-1], timeline[1:])]  # timesteps
@@ -577,7 +586,8 @@ class Graph3DInterpolantModel(pl.LightningModule):
         for idx in tqdm(list(range(len(DT))), total=len(DT)):
             t = timeline[idx]
             dt = DT[idx]
-            time = torch.tensor([t] * num_samples).to(self.device)
+            time = torch.full((num_samples,), t, device=self.device,
+                              dtype=torch.float32 if time_type == "continuous" else torch.long)
             data = self.one_hot(data)
             # Apply Self Conditioning
             pre_conditioning_variables = {}

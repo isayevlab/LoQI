@@ -61,22 +61,21 @@ def test_noncarbon_only_and_replica_forwarding(smi):
 
 
 def test_api_forwards_carbon_only_flag(monkeypatch):
+    from types import SimpleNamespace
+
     from loqi import api
 
-    original = api.featurize.mols_to_data_list
     called = []
 
     def capture(*args, **kwargs):
         called.append(kwargs["c_chirality"])
-        return original(*args, **kwargs)
+        raise RuntimeError("captured graph options")
 
     monkeypatch.setattr(api.featurize, "mols_to_data_list", capture)
-
-    def stop(*args, **kwargs):
-        raise RuntimeError("stop before model loading")
-
-    monkeypatch.setattr(api, "load_model", stop)
-    with pytest.raises(RuntimeError, match="stop before model loading"):
+    sampler = SimpleNamespace(compile_model=False, use_cuda_graphs=False)
+    stub = SimpleNamespace(default_batch_size=1, default_steps=1, get_fast_sampler=lambda **kw: sampler)
+    monkeypatch.setattr(api, "load_model", lambda *a, **kw: stub)
+    with pytest.raises(RuntimeError, match="captured graph options"):
         api.generate_conformers("CC[P@](=O)(C)c1ccccc1", 1, c_chirality=True)
     assert called == [True]
 

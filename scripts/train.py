@@ -14,8 +14,9 @@
 # limitations under the License.
 
 
-import os
+import inspect
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -52,9 +53,7 @@ def main(cfg: DictConfig) -> None:
     if cfg.resume:
         if os.path.isdir(cfg.resume):
             cfg.resume = f"{cfg.resume}/last.ckpt"
-            ckpt = "last"
-        else:
-            ckpt = cfg.resume
+        ckpt = cfg.resume
         pl_module = Graph3DInterpolantModel.load_from_checkpoint(cfg.resume,
                                                                  loss_fn=loss_fn,
                                                                  loss_params=cfg.loss,
@@ -195,6 +194,8 @@ def main(cfg: DictConfig) -> None:
         callbacks=[lr_monitor, evaluation_callback, last_checkpoint_callback,
                    best_checkpoint_callback, train_loss_checkpoint_callback],
         enable_progress_bar=cfg.train.enable_progress_bar,
+        # MiDi shards already-packed batches. Lightning must not shard them again.
+        use_distributed_sampler=cfg.data.data_loader_type != "midi",
         accelerator='gpu',
         devices=cfg.train.gpus,
         num_nodes=num_nodes,
@@ -207,7 +208,12 @@ def main(cfg: DictConfig) -> None:
 
     # Create loaders after DDP initialization so the size sampler receives the
     # real rank/world size and handles distributed sharding exactly once.
-    trainer.fit(model=pl_module, datamodule=datamodule, ckpt_path=ckpt)
+    # Like load_from_checkpoint above, full training resumes require a trusted
+    # Lightning checkpoint (optimizer state and OmegaConf hyperparameters).
+    fit_options = {}
+    if ckpt and "weights_only" in inspect.signature(trainer.fit).parameters:
+        fit_options["weights_only"] = False
+    trainer.fit(model=pl_module, datamodule=datamodule, ckpt_path=ckpt, **fit_options)
 
 
 if __name__ == "__main__":

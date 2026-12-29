@@ -2,9 +2,13 @@
 
 **Generate 3D molecular conformers from SMILES or RDKit molecules.** LoQI
 (Low-energy QM Informed) uses a stereochemistry-aware model to sample
-coordinates. You can then
-relax the structures with AIMNet2, remove duplicates with iRMSD, and check
-whether the conformers preserve the input topology and stereochemistry.
+coordinates. Relax structures with AIMNet2, remove duplicates with iRMSD,
+and check bond lengths, nonbonded clashes and stereochemistry.
+
+**1.2 release candidate** · [Changes and migration guide](CHANGELOG.md) ·
+[GPU benchmarks](scripts/README.md#benchmark-the-inference-api)
+
+The package still uses the verified `loqi_flow_v1.1.0` weights.
 
 [Paper](https://doi.org/10.1038/s43588-026-01072-z) ·
 [Quick start](#quick-start) ·
@@ -26,10 +30,14 @@ CUDA-enabled PyTorch build compatible with your system first. LoQI requires
 ```bash
 python -m pip install "loqi @ git+https://github.com/isayevlab/LoQI.git"
 loqi sample 'CC/C=C/C' -n 3 --seed 42 --topology-check --stereo-check -o pentene.sdf
-loqi check -i pentene.sdf
+loqi check -i pentene.sdf --clash-check --json
 ```
 
-This requests three conformers of (E)-2-pentene. The first run downloads and
+The Git installation follows the repository default branch. To test this
+candidate before publication, install your local checkout with
+`python -m pip install -e .` and confirm `loqi --version` reports `1.2.0rc1`.
+
+The example requests three conformers of (E)-2-pentene. The first run downloads and
 verifies the default `loqi_flow_v1.1.0` checkpoint (about 350 MiB). The SDF
 contains one record per successful sample. Check the reported counts before
 using the structures. You can run inference without downloading ChEMBL3D.
@@ -99,6 +107,7 @@ installs the web app dependencies and iRMSD.
 ```bash
 python -m pip install -e ".[dev,app,tui,postprocess]"
 ruff check .
+ruff check --isolated --select E9,F821,F822,F823 src scripts data_processing app tests
 python -m pytest
 loqi download
 python -m pytest -m slow

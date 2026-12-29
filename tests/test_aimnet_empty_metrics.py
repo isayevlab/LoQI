@@ -9,7 +9,6 @@ from rdkit.Chem import AllChem
 from megalodon.metrics import molecule_metrics_aimnet2 as aimnet
 from megalodon.metrics.conformer_evaluation_callback import (
     ConformerEvaluationCallback,
-    mean_available_metrics,
 )
 
 
@@ -57,7 +56,8 @@ def test_empty_or_all_invalid_never_invokes_aimnet(monkeypatch, opt, reference, 
     refs = list(molecules) if reference else None
     result = metric(molecules, reference_molecules=refs, return_molecules=True)
     assert set(result[0]) == set(metric.empty_values(opt, reference))
-    assert all(math.isnan(value) for value in result[0].values())
+    for key, value in result[0].items():
+        assert value == 0 if key.endswith("_count") else math.isnan(value)
     assert result[1] == []
     if opt:
         assert result[2] == [] and result[3].numel() == 0
@@ -97,17 +97,6 @@ def test_callback_does_not_load_aimnet_for_empty_or_invalid(monkeypatch, molecul
     constructor.assert_not_called()
 
 
-def test_distributed_average_excludes_missing_observations(monkeypatch):
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    def all_reduce(totals):
-        # Other rank supplies a=4, b=6, c=missing.
-        totals += torch.tensor([[4., 6., 0.], [1., 1., 0.]], dtype=totals.dtype)
-    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    result = mean_available_metrics({"a": float("nan"), "b": 2., "c": float("nan")}, "cpu")
-    assert result["a"] == result["b"] == 4.
-    assert math.isnan(result["c"])
-
-
 def test_callback_logs_keys_in_identical_collective_order():
     callback = ConformerEvaluationCallback(
         compute_3D_metrics=False, compute_stereo_metrics=False,
@@ -117,4 +106,4 @@ def test_callback_logs_keys_in_identical_collective_order():
     callback.on_validation_epoch_end(None, module)
     metrics = module.log_dict.call_args.args[0]
     assert list(metrics) == sorted(metrics)
-    assert module.log_dict.call_args.kwargs == {"sync_dist": True}
+    assert module.log_dict.call_args.kwargs == {"sync_dist": False}

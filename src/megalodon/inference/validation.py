@@ -30,21 +30,24 @@ def _check_mol_compatibility(mol_h: Chem.Mol) -> Optional[str]:
 def validate_smiles(
         smiles: str,
         add_hs: bool = True,
+        *, allow_fragments: bool = False,
 ) -> Tuple[Optional[Chem.Mol], Optional[str], Optional[str]]:
     """Validate and revalidate SMILES for LoQI inference."""
     if smiles is None or not str(smiles).strip():
         return None, None, "Empty SMILES string."
 
     smiles = str(smiles).strip()
-    mol = Chem.MolFromSmiles(smiles)
+    params = Chem.SmilesParserParams()
+    params.removeHs = add_hs
+    mol = Chem.MolFromSmiles(smiles, params)
     if mol is None:
         return None, None, f"RDKit failed to parse SMILES: {smiles!r}."
 
-    if len(Chem.GetMolFrags(mol)) > 1:
+    if not allow_fragments and len(Chem.GetMolFrags(mol)) > 1:
         return None, None, "Disconnected fragments are not supported."
 
     canonical = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-    mol_roundtrip = Chem.MolFromSmiles(canonical)
+    mol_roundtrip = Chem.MolFromSmiles(canonical, params)
     if mol_roundtrip is None:
         return None, None, f"Revalidation failed after canonicalization: {canonical!r}."
 

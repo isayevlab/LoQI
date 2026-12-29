@@ -8,22 +8,24 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.resources import files
+from numbers import Integral
 from pathlib import Path
 
 import numpy as np
 import torch
 from rdkit import Chem
 
+from loqi.analysis import _unique_conformer_ids
 from loqi.api import resolve_device
 from megalodon.inference.validation import _check_mol_compatibility
+from megalodon.metrics.aimnet2.dsopt import validate_fire_options
 from megalodon.metrics.molecule_metrics_aimnet2 import (
+    EV_TO_KCAL_PER_MOL,
     Forces,
     MoleculeAIMNet2Metrics,
     is_valid,
     load_aimnet2_module,
 )
-
-EV_TO_KCAL_PER_MOL = 23.060547830619026
 
 _AIMNET_MODEL_CACHE: dict[tuple[str, str], Forces] = {}
 _CACHE_LOCK = threading.Lock()
@@ -41,7 +43,12 @@ __all__ = [
 
 @dataclass(frozen=True)
 class RelaxationStats:
-    """Summary metrics from a batched AIMNet2 relaxation run."""
+    """Per-run counts for input conformers and terminal outcomes.
+
+    n_relaxed = n_converged + n_capped. Failed optimizations and skipped
+    inputs are excluded from n_relaxed, even if retained without energies.
+    converged_fraction uses all attempted optimizations as denominator.
+    """
 
     opt_total_time: float
     avg_energy_drop_kcal: float
@@ -50,6 +57,9 @@ class RelaxationStats:
     n_input: int
     n_relaxed: int
     n_skipped: int
+    n_failed: int = 0
+    n_capped: int = 0
+    n_converged: int = 0
 
 
 def default_aimnet2_model_path() -> Path:
@@ -60,6 +70,7 @@ def default_aimnet2_model_path() -> Path:
     return path
 
 
+@torch.inference_mode(False)
 def _get_aimnet_forces(model_path: Path, device: torch.device) -> Forces:
     key = (str(model_path.resolve()), str(device))
     with _CACHE_LOCK:
@@ -84,7 +95,7 @@ def _build_aimnet_metrics(
     metrics.opt_metrics = True
     metrics.opt_params = {"fmax": float(fmax), "max_nstep": int(max_nstep)}
     metrics.device = str(device)
-    metrics.batchsize = max(1, int(batch_size))
+    metrics.batchsize = int(batch_size)
     metrics.chunked = True
     return metrics
 
@@ -101,6 +112,8 @@ def sort_conformers_by_energy(
     Non-finite energies (``NaN``/``inf``) are placed last and excluded if ``energy_window``
     is set. Returns ``(sorted_mol, sorted_energies, original_indices)``.
     """
+    if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, Integral) or top_k < 1):
+        raise ValueError("top_k must be a positive integer.")
     if energy_window is not None and (not math.isfinite(energy_window) or energy_window < 0):
         raise ValueError("energy_window must be finite and non-negative.")
     confs = list(mol.GetConformers())
@@ -128,9 +141,7 @@ def sort_conformers_by_energy(
             continue
         kept.append(idx)
     if top_k is not None:
-        if top_k < 1:
-            raise ValueError("top_k must be at least 1.")
-        kept = kept[: int(top_k)]
+        kept = kept[:top_k]
 
     out = Chem.Mol(mol)
     out.RemoveAllConformers()
@@ -149,8 +160,15 @@ def validate_relaxation_inputs(molecules: Sequence[Chem.Mol], *, bundled: bool =
         mol = Chem.Mol(source)
         if not mol.GetNumConformers() or not is_valid(mol):
             continue  # The relaxation pipeline handles skipped records separately.
-        if any(not conf.Is3D() for conf in mol.GetConformers()):
-            raise ValueError(f"AIMNet2 requires 3D coordinates for molecule {idx}.")
+        for position, conf in enumerate(mol.GetConformers(), start=1):
+            label = f"molecule {idx}, conformer {position}"
+            if not conf.Is3D():
+                raise ValueError(f"AIMNet2 requires 3D coordinates for {label}.")
+            # Check in the representation seen by the model. Chem.AddHs without
+            # addCoords can leave multiple H atoms coincident at the origin.
+            coords = np.asarray(conf.GetPositions(), dtype=np.float32)
+            if not np.isfinite(coords).all() or len(np.unique(coords, axis=0)) != len(coords):
+                raise ValueError(f"AIMNet2 requires finite, distinct atom coordinates for {label}.")
         if any(atom.GetTotalNumHs() for atom in mol.GetAtoms()):
             raise ValueError(f"AIMNet2 requires explicit hydrogens with 3D coordinates for molecule {idx}.")
         if bundled and (error := _check_mol_compatibility(mol)):
@@ -182,48 +200,34 @@ def relax_conformers(
         device: Torch device (defaults to CUDA when available).
         model_path: Optional path to a custom AIMNet2 ``.jpt`` model.
         sort_by_energy: If ``True``, sort each molecule's conformers by ascending energy.
-        keep_unrelaxed_invalid: If ``True``, retain conformers skipped by AIMNet2 validity
-            checks (e.g. disconnected fragments) with ``nan`` energy instead of dropping them.
+        keep_unrelaxed_invalid: Retain skipped conformers (e.g. disconnected fragments)
+            and failed optimizations at their original coordinates with ``nan`` energy.
         return_stats: If ``True``, return ``(relaxed_molecules, energies_kcal, stats)``.
 
     Returns:
         ``(relaxed_molecules, energies_kcal)`` (or 3-tuple with :class:`RelaxationStats`
         when ``return_stats=True``) in the same order as ``molecules``.
     """
-    if not molecules:
-        empty_stats = RelaxationStats(0.0, float("nan"), float("nan"), float("nan"), 0, 0, 0)
-        return ([], [], empty_stats) if return_stats else ([], [])
-
+    validate_fire_options(fmax, max_nstep, batch_size)
     validate_relaxation_inputs(molecules, bundled=model_path is None)
-    dev = resolve_device(device)
-    mpath = Path(model_path) if model_path is not None else default_aimnet2_model_path()
-    metrics = _build_aimnet_metrics(
-        mpath,
-        dev,
-        batch_size=batch_size,
-        fmax=fmax,
-        max_nstep=max_nstep,
-    )
-
-    # Flatten multi-conformer molecules into single-conformer RDKit Mols for batched FIRE.
     flat_mols: list[Chem.Mol] = []
-    owners: list[tuple[int, int]] = []
-    for mol_idx, mol in enumerate(molecules):
-        for conf_pos, conf in enumerate(mol.GetConformers()):
+    owners: list[int] = []
+    relaxed_out = []
+    for mol_idx, source in enumerate(molecules):
+        mol = _unique_conformer_ids(source)
+        out = Chem.Mol(mol)
+        out.RemoveAllConformers()
+        relaxed_out.append(out)
+        for conf in mol.GetConformers():
             single = Chem.Mol(mol, confId=conf.GetId())
             single.GetConformer().SetId(0)
             flat_mols.append(single)
-            owners.append((mol_idx, conf_pos))
+            owners.append(mol_idx)
 
-    if not flat_mols:
-        out_mols = [Chem.Mol(m) for m in molecules]
-        out_energies: list[list[float]] = [[] for _ in molecules]
-        empty_stats = RelaxationStats(0.0, float("nan"), float("nan"), float("nan"), 0, 0, 0)
-        return (out_mols, out_energies, empty_stats) if return_stats else (out_mols, out_energies)
-
+    energies_per_mol: list[list[float]] = [[] for _ in molecules]
     valid_flags = [is_valid(fm) for fm in flat_mols]
-    n_skipped = sum(1 for v in valid_flags if not v)
-    if n_skipped > 0:
+    n_skipped = len(valid_flags) - sum(valid_flags)
+    if n_skipped:
         warnings.warn(
             f"AIMNet2 relaxation skipped {n_skipped}/{len(flat_mols)} conformer(s) that failed "
             "single-fragment RDKit validity checks (e.g. disconnected fragments/salts).",
@@ -231,34 +235,40 @@ def relax_conformers(
             stacklevel=2,
         )
 
-    raw_metrics, _, opt_mols, opt_energies = metrics(flat_mols, reference_molecules=None, return_molecules=True)
-    energies_np = (
-        opt_energies.detach().cpu().numpy() * EV_TO_KCAL_PER_MOL
-        if hasattr(opt_energies, "detach")
-        else np.asarray(opt_energies, dtype=float) * EV_TO_KCAL_PER_MOL
-    )
+    raw_metrics = {}
+    opt_mols = []
+    energies_kcal = []
+    if any(valid_flags):
+        metrics = _build_aimnet_metrics(
+            Path(model_path) if model_path is not None else default_aimnet2_model_path(),
+            resolve_device(device),
+            batch_size=batch_size,
+            fmax=fmax,
+            max_nstep=max_nstep,
+        )
+        raw_metrics, _, opt_mols, opt_energies = metrics(flat_mols, reference_molecules=None, return_molecules=True)
+        energies_kcal = (opt_energies.detach().cpu() * EV_TO_KCAL_PER_MOL).tolist()
+        if len(opt_mols) != sum(valid_flags) or len(energies_kcal) != len(opt_mols):
+            raise RuntimeError("AIMNet2 returned an inconsistent number of optimized structures or energies.")
 
-    relaxed_out = [Chem.Mol(m) for m in molecules]
-    for m in relaxed_out:
-        m.RemoveAllConformers()
-    energies_per_mol: list[list[float]] = [[] for _ in molecules]
-
-    opt_iter = iter(zip(opt_mols, energies_np.tolist(), strict=True))
-    for (mol_idx, _), fm, ok in zip(owners, flat_mols, valid_flags, strict=True):
+    opt_iter = iter(zip(opt_mols, energies_kcal, strict=True))
+    n_failed = 0
+    for mol_idx, fm, ok in zip(owners, flat_mols, valid_flags, strict=True):
+        conf = Chem.Conformer(fm.GetConformer())
+        energy = math.nan
         if ok:
-            opt_m, e_kcal = next(opt_iter)
-            # Optimizers may discard RDKit conformer properties. Carry the
-            # original record forward, replacing only its coordinates.
-            conf = Chem.Conformer(fm.GetConformer())
-            conf.SetPositions(opt_m.GetConformer().GetPositions())
-            conf.SetId(relaxed_out[mol_idx].GetNumConformers())
-            relaxed_out[mol_idx].AddConformer(conf, assignId=False)
-            energies_per_mol[mol_idx].append(float(e_kcal))
-        elif keep_unrelaxed_invalid:
-            conf = Chem.Conformer(fm.GetConformer(0))
-            conf.SetId(relaxed_out[mol_idx].GetNumConformers())
-            relaxed_out[mol_idx].AddConformer(conf, assignId=False)
-            energies_per_mol[mol_idx].append(float("nan"))
+            optimized, energy = next(opt_iter)
+            positions = optimized.GetConformer().GetPositions()
+            if math.isfinite(energy) and np.isfinite(positions).all():
+                conf.SetPositions(positions)
+            else:
+                energy = math.nan
+                n_failed += 1
+        if keep_unrelaxed_invalid or math.isfinite(energy):
+            relaxed_out[mol_idx].AddConformer(conf, assignId=True)
+            energies_per_mol[mol_idx].append(energy)
+    if n_failed:
+        warnings.warn(f"AIMNet2 failed for {n_failed} conformer(s) with nonfinite results.", stacklevel=2)
 
     if sort_by_energy:
         sorted_mols: list[Chem.Mol] = []
@@ -276,8 +286,11 @@ def relax_conformers(
         median_energy_drop_kcal=float(raw_metrics.get("opt_median_energy_drop", float("nan"))),
         converged_fraction=float(raw_metrics.get("opt_converged", float("nan"))),
         n_input=len(flat_mols),
-        n_relaxed=len(opt_mols),
+        n_relaxed=len(opt_mols) - n_failed,
         n_skipped=n_skipped,
+        n_failed=n_failed,
+        n_capped=int(raw_metrics.get("opt_capped_count", 0)),
+        n_converged=int(raw_metrics.get("opt_converged_count", 0)),
     )
     if return_stats:
         return relaxed_out, energies_per_mol, stats
@@ -296,6 +309,13 @@ def select_unique_irmsd(
     clustering so the lowest-energy conformer in every iRMSD cluster is retained.
     Returns ``(pruned_mol, selected_original_indices)``.
     """
+    if not math.isfinite(rthr) or rthr <= 0:
+        raise ValueError("rthr must be finite and positive.")
+    if energies is not None and len(energies) != mol.GetNumConformers():
+        raise ValueError(f"Conformer count ({mol.GetNumConformers()}) does not match energy count ({len(energies)}).")
+    confs = list(mol.GetConformers())
+    if len(confs) <= 1:
+        return Chem.Mol(mol), list(range(len(confs)))
     try:
         from irmsd import sorter_irmsd_rdkit  # type: ignore
     except ImportError as exc:
@@ -303,13 +323,7 @@ def select_unique_irmsd(
             "irmsd is required for conformer deduplication; install with `pip install 'loqi[postprocess]'`."
         ) from exc
 
-    confs = list(mol.GetConformers())
-    if len(confs) <= 1:
-        return Chem.Mol(mol), list(range(len(confs)))
-
     if energies is not None:
-        if len(energies) != len(confs):
-            raise ValueError(f"Conformer count ({len(confs)}) does not match energy count ({len(energies)}).")
         order = sorted(
             range(len(confs)),
             key=lambda i: (
@@ -330,6 +344,8 @@ def select_unique_irmsd(
 
     groups, _ = sorter_irmsd_rdkit(singles, rthr=float(rthr), iinversion=2, allcanon=True, printlvl=0)
     groups = np.asarray(groups).reshape(-1)
+    if len(groups) != len(confs):
+        raise RuntimeError("iRMSD returned an inconsistent number of cluster assignments.")
     selected_indices: list[int] = []
     seen: set[int] = set()
     for pos, gid in enumerate(groups.tolist()):

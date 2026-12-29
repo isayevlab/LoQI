@@ -9,9 +9,11 @@ memory pools, and dynamic-batch torch.compile.
 from __future__ import annotations
 
 import os
+import time
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +22,7 @@ import torch
 import torch.nn.functional as F
 from torch_geometric.data import Data
 
+from loqi.defaults import DEFAULT_MAX_CUDA_GRAPHS
 from megalodon.dynamics.fast_fn_model import FastDenseMegaFNV3Conf, resolve_precision
 from megalodon.dynamics.fn_model import MegaFNV3Conf
 
@@ -31,7 +34,6 @@ DEFAULT_SIZE_BUCKETS: tuple[int, ...] = (
 # Empirically 24%-92% faster and ~2x lower VRAM than 375k on heterogeneous libraries.
 DEFAULT_EDGE_BUDGET: int = 187_500
 DEFAULT_EAGER_MAX_SIZE_SPREAD: int = 8
-DEFAULT_MAX_CUDA_GRAPHS: int = 8
 
 
 @dataclass(frozen=True)
@@ -102,12 +104,30 @@ def pick_bucket_size(n_atoms: int, buckets: tuple[int, ...] = DEFAULT_SIZE_BUCKE
     return ((n_atoms + 7) // 8) * 8
 
 
+def validate_dense_size(
+    n_atoms: int,
+    *,
+    edge_budget: int,
+    use_buckets: bool,
+    bucket_sizes: tuple[int, ...] = DEFAULT_SIZE_BUCKETS,
+) -> None:
+    """Reject even a single graph if its padded square exceeds the requested budget."""
+    width = pick_bucket_size(n_atoms, bucket_sizes) if use_buckets else n_atoms
+    if width * width > edge_budget:
+        raise ValueError(
+            f"Dense graph with {n_atoms} atoms (padded to {width}) needs {width * width} pairs, "
+            f"exceeding the edge budget of {edge_budget}. Increase batch_atoms if memory permits."
+        )
+
+
 def data_to_dense_graph(
     data: Data,
     *,
     mol_idx: int,
     charge_offset: int = 2,
     preserve_stereo_edges: bool = False,
+    edge_budget: int = DEFAULT_EDGE_BUDGET,
+    use_buckets: bool = False,
 ) -> DenseMolGraph:
     """Convert a PyG Data object to a compact DenseMolGraph matching BatchPreProcessor coalescing.
 
@@ -115,6 +135,7 @@ def data_to_dense_graph(
     ``sort_edge_index`` + ``coalesce`` for ~10-20x faster CPU packing.
     """
     n_atoms = int(data.x.shape[0])
+    validate_dense_size(n_atoms, edge_budget=edge_budget, use_buckets=use_buckets)
     h_idx = data.x.to(dtype=torch.long).contiguous()
     charge_idx = (data.charges.to(dtype=torch.long) + int(charge_offset)).contiguous()
     edge_mat = torch.zeros((n_atoms, n_atoms), dtype=torch.long)
@@ -206,7 +227,10 @@ def pack_dense_batches(
     if not sorted_pairs:
         return []
 
-    budget = max(1, int(edge_budget))
+    budget = int(edge_budget)
+    validate_dense_size(
+        sorted_pairs[-1][0].n_atoms, edge_budget=budget, use_buckets=use_buckets, bucket_sizes=bucket_sizes
+    )
     batches: list[DenseBatch] = []
 
     if use_buckets:
@@ -216,7 +240,7 @@ def pack_dense_batches(
             bucket_groups.setdefault(n_pad, []).append((g, count))
 
         for n_pad in sorted(bucket_groups):
-            max_b = max(1, budget // max(n_pad * n_pad, 1))
+            max_b = budget // (n_pad * n_pad)
             cur_entries: list[tuple[DenseMolGraph, int]] = []
             cur_b = 0
             for g, rem in bucket_groups[n_pad]:
@@ -242,12 +266,12 @@ def pack_dense_batches(
 
         for g, rem in sorted_pairs:
             n = g.n_atoms
-            max_b_for_n = max(1, budget // max(n * n, 1))
+            max_b_for_n = budget // (n * n)
             while rem > 0:
                 if cur_entries:
                     new_max_n = max(cur_max_n, n)
                     spread_ok = (new_max_n - cur_min_n) <= max_size_spread
-                    max_b_combined = max(1, budget // max(new_max_n * new_max_n, 1))
+                    max_b_combined = budget // (new_max_n * new_max_n)
                     if not spread_ok or cur_b >= max_b_combined:
                         batches.append(_build_dense_batch(cur_entries, cur_max_n))
                         cur_entries = []
@@ -258,12 +282,12 @@ def pack_dense_batches(
                     space = max_b_for_n
                 else:
                     cur_max_n = max(cur_max_n, n)
-                    space = max(1, budget // max(cur_max_n * cur_max_n, 1)) - cur_b
-                take = min(rem, max(1, space))
+                    space = budget // (cur_max_n * cur_max_n) - cur_b
+                take = min(rem, space)
                 cur_entries.append((g, take))
                 cur_b += take
                 rem -= take
-                if cur_b >= max(1, budget // max(cur_max_n * cur_max_n, 1)):
+                if cur_b >= budget // (cur_max_n * cur_max_n):
                     batches.append(_build_dense_batch(cur_entries, cur_max_n))
                     cur_entries = []
                     cur_b = 0
@@ -282,15 +306,44 @@ def _unwrap_eval_module(wrapper):
 
 
 def can_use_fast_dense_engine(model) -> bool:
-    """Return True if the Lightning model's dynamics backbone is MegaFNV3Conf."""
+    """Dense kernels implement four distance features and all off-diagonal pairs."""
     if model is None or not hasattr(model, "dynamics"):
         return False
     dyn = _unwrap_eval_module(model.dynamics)
-    if not isinstance(dyn, MegaFNV3Conf):
+    if not isinstance(dyn, MegaFNV3Conf) or dyn.scale_dist_features != 4:
+        return False
+    if any(layer.prune_edges for layer in dyn.egnn_layers):
         return False
     if not hasattr(model, "interpolants") or "x" not in model.interpolants or model.interpolants["x"] is None:
         return False
     return True
+
+
+@dataclass
+class GraphStats:
+    """Cumulative batch counts. A miss triggers either a capture or an eager fallback."""
+
+    hits: int = 0
+    misses: int = 0
+    captures: int = 0
+    evictions: int = 0
+    fallbacks: int = 0
+    capture_seconds: float = 0.0
+
+
+@dataclass
+class _CapturedStep:
+    graph: torch.cuda.CUDAGraph
+    inputs: dict[str, torch.Tensor]
+    output: torch.Tensor
+    last_use: int
+
+    def replay(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        self.inputs["X"].copy_(x)
+        self.inputs["t_norm"].copy_(t)
+        self.graph.replay()
+        # Heun and self-conditioning can both need the previous prediction.
+        return self.output.clone()
 
 
 class FastDenseSampler:
@@ -309,6 +362,8 @@ class FastDenseSampler:
         use_triton: bool = True,
         scale_coords: float = 1.0,
     ):
+        if not can_use_fast_dense_engine(model):
+            raise ValueError("The dense engine requires a full-edge MegaFNV3Conf with scale_dist_features=4.")
         self.pl_model = model
         self.device = model.device
         self.scale_coords = float(scale_coords)
@@ -333,7 +388,7 @@ class FastDenseSampler:
         self.dense_net = FastDenseMegaFNV3Conf(
             dyn,
             compute_dtype=self.compute_dtype,
-            use_triton=use_triton,
+            use_triton=use_triton and self.device.type == "cuda",
         ).to(self.device).eval()
 
         # Optional self-conditioning module (EMA weights when enabled, e.g., v1.0 diffusion).
@@ -366,74 +421,84 @@ class FastDenseSampler:
                 dynamic=self.compile_dynamic,
             )
 
-        # Shared CUDA Graph memory pool + bounded LRU cache prevents O(num_shapes) VRAM leaks.
-        self._graph_pool = torch.cuda.graph_pool_handle() if self.use_cuda_graphs else None
-        self._cuda_graphs: OrderedDict[
-            tuple[int, int], tuple[torch.cuda.CUDAGraph, dict[str, torch.Tensor], torch.Tensor]
-        ] = OrderedDict()
+        self.graph_stats = GraphStats()
+        self._cuda_graphs: OrderedDict[tuple[int, int], _CapturedStep] = OrderedDict()
+        self._pending_shapes: OrderedDict[tuple[int, int], None] = OrderedDict()
+        self._graph_pool = None
+        self.clear_cuda_graphs()
 
     def clear_cuda_graphs(self) -> None:
-        """Release all cached CUDA Graphs and reclaim their shared pool references."""
+        """Release all captured and pending shapes. Preserve lifetime statistics."""
         self._cuda_graphs.clear()
-        if self.use_cuda_graphs and self.device.type == "cuda":
-            self._graph_pool = torch.cuda.graph_pool_handle()
+        self._pending_shapes.clear()
+        if self.use_cuda_graphs:
+            with torch.cuda.device(self.device):
+                self._graph_pool = torch.cuda.graph_pool_handle()
 
     @staticmethod
     def _zero_com(x: torch.Tensor, node_mask_f: torch.Tensor, inv_n: torch.Tensor) -> torch.Tensor:
         x_m = x * node_mask_f
         return (x_m - x_m.sum(dim=1, keepdim=True) * inv_n) * node_mask_f
 
-    def _run_step_fn(
-        self,
-        X: torch.Tensor,
-        H_emb: torch.Tensor,
-        E_emb: torch.Tensor,
-        t_norm: torch.Tensor,
-        node_mask: torch.Tensor,
-        pair_mask: torch.Tensor,
-        n_nodes: torch.Tensor,
-    ) -> torch.Tensor:
-        if self._compiled_fn is not None:
-            return self._compiled_fn(X, H_emb, E_emb, t_norm, node_mask, pair_mask, n_nodes)
-        if self.use_cuda_graphs:
-            key = (int(X.shape[0]), int(X.shape[1]))
-            entry = self._cuda_graphs.get(key)
-            if entry is None:
-                while len(self._cuda_graphs) >= self.max_cuda_graphs:
-                    self._cuda_graphs.popitem(last=False)
-                static_in = {
-                    "X": X.clone(),
-                    "H_emb": H_emb.clone(),
-                    "E_emb": E_emb.clone(),
-                    "t_norm": t_norm.clone(),
-                    "node_mask": node_mask.clone(),
-                    "pair_mask": pair_mask.clone(),
-                    "n_nodes": n_nodes.clone(),
-                }
-                s = torch.cuda.Stream()
-                s.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(s):
-                    for _ in range(2):
-                        _ = self.dense_net(**static_in)
-                torch.cuda.current_stream().wait_stream(s)
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, pool=self._graph_pool):
-                    static_out = self.dense_net(**static_in)
-                self._cuda_graphs[key] = (g, static_in, static_out)
-                entry = self._cuda_graphs[key]
-            else:
-                self._cuda_graphs.move_to_end(key)
-            g, static_in, static_out = entry
-            static_in["X"].copy_(X)
-            static_in["H_emb"].copy_(H_emb)
-            static_in["E_emb"].copy_(E_emb)
-            static_in["t_norm"].copy_(t_norm)
-            static_in["node_mask"].copy_(node_mask)
-            static_in["pair_mask"].copy_(pair_mask)
-            static_in["n_nodes"].copy_(n_nodes)
-            g.replay()
-            return static_out.clone()
-        return self.dense_net(X, H_emb, E_emb, t_norm, node_mask, pair_mask, n_nodes)
+    def _admit_shape(self, key: tuple[int, int], now: int) -> bool:
+        """Require two uses and avoid evicting active shapes during cyclic workloads."""
+        window = 2 * self.max_cuda_graphs
+        if key not in self._pending_shapes:
+            self._pending_shapes[key] = None
+            if len(self._pending_shapes) > window:
+                self._pending_shapes.popitem(last=False)
+            return False
+        if len(self._cuda_graphs) >= self.max_cuda_graphs:
+            oldest = next(iter(self._cuda_graphs.values()))
+            if now - oldest.last_use <= window:
+                self._pending_shapes.move_to_end(key)
+                return False
+            self._cuda_graphs.popitem(last=False)
+            self.graph_stats.evictions += 1
+        del self._pending_shapes[key]
+        return True
+
+    # Cached buffers must remain writable on a later call outside inference_mode.
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def _prepare_graph(
+        self, x: torch.Tensor, t: torch.Tensor, **static: torch.Tensor
+    ) -> _CapturedStep | None:
+        """Bind embeddings and masks once per batch, including on a cache hit."""
+        key = (int(x.shape[0]), int(x.shape[1]))
+        stats = self.graph_stats
+        now = stats.hits + stats.misses + 1
+        entry = self._cuda_graphs.get(key)
+        if entry is not None:
+            stats.hits += 1
+            entry.last_use = now
+            self._cuda_graphs.move_to_end(key)
+            for name, value in static.items():
+                entry.inputs[name].copy_(value)
+            return entry
+
+        stats.misses += 1
+        if not self._admit_shape(key, now):
+            stats.fallbacks += 1
+            return None
+
+        started = time.perf_counter()
+        inputs = {name: value.clone() for name, value in static.items()}
+        inputs.update(X=x.clone(), t_norm=t.clone())
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                self.dense_net(**inputs)
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self._graph_pool, stream=stream):
+            output = self.dense_net(**inputs)
+        stats.captures += 1
+        stats.capture_seconds += time.perf_counter() - started
+        entry = _CapturedStep(graph, inputs, output, now)
+        self._cuda_graphs[key] = entry
+        return entry
 
     def _apply_self_conditioning(
         self,
@@ -489,6 +554,13 @@ class FastDenseSampler:
                     "use a flow-matching model such as 'loqi_flow_v1.1.0' for variable step counts."
                 )
 
+        # The current device selects the capture stream and the Triton launch device.
+        with torch.cuda.device(self.device) if self.device.type == "cuda" else nullcontext():
+            return self._sample_batch(batch, timesteps, solver, is_diffusion)
+
+    def _sample_batch(
+        self, batch: DenseBatch, timesteps: int, solver: str, is_diffusion: bool
+    ) -> list[np.ndarray]:
         dev = self.device
         # Transfer only the U unique graphs to GPU, compute static embeddings once,
         # and expand replicas on GPU!
@@ -515,7 +587,9 @@ class FastDenseSampler:
         u_e_oh = F.one_hot(u_edge_mat, self.num_edge_classes).float()
         u_H_emb, u_E_emb = self.dense_net.embed_static(u_h_oh, u_e_oh, u_node_mask, u_pair_mask)
 
-        if U == B and torch.equal(rep_idx, torch.arange(B, device=dev)):
+        # Compare the original host indices, avoiding a blocking GPU scalar read.
+        indices = batch.replica_indices
+        if U == B and indices.device.type == "cpu" and torch.equal(indices, torch.arange(B, device="cpu")):
             H_emb = u_H_emb
             E_emb = u_E_emb
             node_mask = u_node_mask
@@ -534,9 +608,11 @@ class FastDenseSampler:
         time_disc = self.interpolant_params.get("sample_time_discretization", "linear")
         if interp_time_type == "continuous":
             if time_disc == "linear":
-                timeline = torch.linspace(float(self.interpolant_params.min_t), 1.0, timesteps + 1).tolist()
+                timeline = torch.linspace(
+                    float(self.interpolant_params.min_t), 1.0, timesteps + 1, dtype=torch.float32
+                ).tolist()
             elif time_disc == "log":
-                timeline = (1.0 - torch.logspace(-2, 0, timesteps + 1)).flip(dims=[0]).tolist()
+                timeline = (1.0 - torch.logspace(-2, 0, timesteps + 1, dtype=torch.float32)).flip(dims=[0]).tolist()
             else:
                 raise ValueError(f"Unsupported sample_time_discretization: {time_disc!r}")
             dt_list = [t1 - t0 for t0, t1 in zip(timeline[:-1], timeline[1:], strict=True)]
@@ -566,6 +642,18 @@ class FastDenseSampler:
         x_hat = x_t
 
         t_buf = torch.empty((B,), device=dev, dtype=torch.float32)
+        graph = None
+        if self.use_cuda_graphs:
+            t_buf.fill_(1.0 if self.time_type == "discrete" else float(timeline[0]))
+            graph = self._prepare_graph(
+                x_t, t_buf, H_emb=H_emb, E_emb=E_emb, node_mask=node_mask, pair_mask=pair_mask, n_nodes=n_nodes
+            )
+        network = self._compiled_fn if self._compiled_fn is not None else self.dense_net
+
+        def predict(x: torch.Tensor) -> torch.Tensor:
+            if graph is not None:
+                return graph.replay(x, t_buf)
+            return network(x, H_emb, E_emb, t_buf, node_mask, pair_mask, n_nodes)
 
         for idx, dt in enumerate(dt_list):
             t_val = timeline[idx]
@@ -576,7 +664,7 @@ class FastDenseSampler:
             t_buf.fill_(t_norm_val)
 
             x_in = self._apply_self_conditioning(x_t, prev_x_hat, node_mask_f)
-            x_hat = self._run_step_fn(x_in, H_emb, E_emb, t_buf, node_mask, pair_mask, n_nodes)
+            x_hat = predict(x_in)
             prev_x_hat = x_hat
 
             if is_diffusion:
@@ -600,7 +688,7 @@ class FastDenseSampler:
                             x_pred = self._zero_com(x_pred, node_mask_f, inv_n)
                         t_next = float(timeline[idx + 1])
                         t_buf.fill_(t_next)
-                        v2 = self._run_step_fn(x_pred, H_emb, E_emb, t_buf, node_mask, pair_mask, n_nodes)
+                        v2 = predict(x_pred)
                         x_t = (x_t + 0.5 * dt * (x_hat + v2)) * node_mask_f
                     else:
                         x_t = (x_t + dt * x_hat) * node_mask_f

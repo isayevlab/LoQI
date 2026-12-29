@@ -17,7 +17,6 @@
 import numpy as np
 from rdkit import Chem
 from scipy.stats import wasserstein_distance
-from torchmetrics import MeanMetric
 
 from megalodon.metrics.geometry import (
     compute_bond_lengths,
@@ -84,15 +83,20 @@ def collect_geometry(mols, compute_function, preserve_aromatic=True):
             Chem.SanitizeMol(mol)
             if not preserve_aromatic:
                 Chem.Kekulize(mol, clearAromaticFlags=True)
-            result = compute_function(mol)
+            try:
+                result = compute_function(mol)
+            except ValueError:
+                # Coincident atoms can make RDKit angles or torsions undefined.
+                continue
             results.append(result)
 
     for result in results:
         for key, (diff_list, count) in result.items():
             if key not in diff_sums:
                 diff_sums[key] = [[], 0]
-            diff_sums[key][0].extend(diff_list)
-            diff_sums[key][1] += count
+            finite = [value for value in diff_list if np.isfinite(value)]
+            diff_sums[key][0].extend(finite)
+            diff_sums[key][1] += len(finite)
 
     return diff_sums
 
@@ -137,12 +141,12 @@ def wasserstein(data, result, support="joint", bins=1000):
     else:
         x_min, x_max = support
 
-    y_data, x_data = np.histogram(data, bins=bins, range=(x_min, x_max), density=True)
-    y_res, x_res = np.histogram(result, bins=bins, range=(x_min, x_max), density=True)
+    y_data, x_data = np.histogram(data, bins=bins, range=(x_min, x_max))
+    y_res, x_res = np.histogram(result, bins=bins, range=(x_min, x_max))
     y_data = np.nan_to_num(y_data, nan=0.0)
     y_res = np.nan_to_num(y_res, nan=0.0)
     if y_data.sum() == 0 or y_res.sum() == 0:
-        return 0.0
+        return float("nan")
 
     return wasserstein_distance(
         (x_data[:-1] + x_data[1:]) / 2, (x_res[:-1] + x_res[1:]) / 2, y_data, y_res
@@ -150,7 +154,7 @@ def wasserstein(data, result, support="joint", bins=1000):
 
 
 def compute_distance(rdkit_molecules, dataset_values, agg_idx, compute_function, support="joint",
-        bins=1000, preserve_aromatic=True):
+        bins=1000, preserve_aromatic=True, *, return_coverage=False):
     """
     Compute the weighted Wasserstein distance between molecule geometries.
 
@@ -164,79 +168,56 @@ def compute_distance(rdkit_molecules, dataset_values, agg_idx, compute_function,
         preserve_aromatic (bool): Whether to preserve aromatic bond information.
 
     Returns:
-        float: Weighted Wasserstein distance.
+        Weighted Wasserstein distance on shared support. With return_coverage,
+        include the fraction of reference observations represented. No comparable
+        classes yield NaN, including when one of the populations is empty.
     """
     result_dict = collect_geometry(rdkit_molecules, compute_function, preserve_aromatic=preserve_aromatic)
     agg_dataset = aggregate_dict(dataset_values, agg_idx)
     agg_res = aggregate_dict(result_dict, agg_idx)
 
-    tot_n = sum(v[1] for v in agg_dataset.values())
-    weights = {k: v[1] / tot_n for k, v in agg_dataset.items()}
-
-    res_distance = 0
-
-    for k in agg_dataset:
-        if k in agg_res and agg_res[k][1] > 1:
-            res_distance += wasserstein(agg_dataset[k][0], agg_res[k][0], support=support,
-                                        bins=bins) * weights[k]
-    return res_distance
+    total = sum(v[1] for v in agg_dataset.values())
+    comparable = 0
+    weighted = 0.0
+    for key, (reference, count) in agg_dataset.items():
+        if key not in agg_res or agg_res[key][1] <= 1:
+            continue
+        value = wasserstein(reference, agg_res[key][0], support=support, bins=bins)
+        if np.isfinite(value):
+            comparable += count
+            weighted += value * count
+    distance = weighted / comparable if comparable else float("nan")
+    coverage = comparable / total if total else 0.0
+    return (distance, coverage) if return_coverage else distance
 
 
 class Molecule3DMetrics:
-    """
-    Class to compute 3D metrics for molecules, including bond lengths, angles, and optionally dihedrals.
-    """
+    """Compare one complete panel with reference geometry distributions."""
 
     def __init__(self, dataset_info, device="cpu", test=False, preserve_aromatic=False):
-        self.bond_lengths_w1 = MeanMetric().to(device)
-        self.angles_w1 = MeanMetric().to(device)    
-        self.dihedrals_w1 = MeanMetric().to(device)
         self.statistics = dataset_info["statistics"]
         self.test = test
         self.preserve_aromatic = preserve_aromatic
 
-
-    def reset(self):
-        """Reset all metrics."""
-        self.bond_lengths_w1.reset()
-        self.angles_w1.reset()
-        if self.dihedrals_w1:
-            self.dihedrals_w1.reset()
-
     def __call__(self, molecules):
-        """
-        Compute metrics for a batch of molecules.
-
-        Args:
-            molecules (list): List of molecule objects.
-
-        Returns:
-            dict: Computed metrics.
-        """
-        stats = self.statistics
-        if stats is None:
+        if self.statistics is None:
             return {}
-        bond_lengths = compute_distance(molecules, stats.bond_lengths, 1, compute_bond_lengths,
-                                        support="joint", preserve_aromatic=self.preserve_aromatic)
-        bond_angles = compute_distance(molecules, stats.bond_angles, 2, compute_bond_angles,
-                                       support=(0, 360), bins=360, preserve_aromatic=self.preserve_aromatic)
-        torsions = compute_distance(molecules, stats.dihedrals, 3, compute_torsion_angles,
-                                    support=(-180, 180), bins=360, preserve_aromatic=self.preserve_aromatic)
-
-        self.bond_lengths_w1(bond_lengths)
-        self.angles_w1(bond_angles)
-        if self.dihedrals_w1:
-            self.dihedrals_w1(torsions)
-
-        metrics = {
-            "bond_lengths": self.bond_lengths_w1.compute().item(),
-            "bond_angles": self.angles_w1.compute().item(),
-            "dihedrals": self.dihedrals_w1.compute().item()
-        }
-
+        metrics = {}
+        for name, index, compute, support, bins in (
+            ("bond_lengths", 1, compute_bond_lengths, "joint", 1000),
+            ("bond_angles", 2, compute_bond_angles, (0, 360), 360),
+            ("dihedrals", 3, compute_torsion_angles, (-180, 180), 360),
+        ):
+            metrics[name], metrics[name + "_coverage"] = compute_distance(
+                molecules, getattr(self.statistics, name), index, compute, support=support, bins=bins,
+                preserve_aromatic=self.preserve_aromatic, return_coverage=True,
+            )
         return metrics
 
     @staticmethod
     def default_values():
-        """Return default metric values."""
-        return {"bond_lengths": 10.0, "bond_angles": 10.0, "dihedrals": 10.0}
+        values = {}
+        for name in ("bond_lengths", "bond_angles", "dihedrals"):
+            values[name] = float("nan")
+            values[name + "_coverage"] = 0.0
+        return values

@@ -25,6 +25,9 @@ def test_rdkit_inputs_are_normalized_without_mutation(monkeypatch):
         raise RuntimeError("captured")
 
     monkeypatch.setattr(api.featurize, "mols_to_data_list", capture)
+    sampler = SimpleNamespace(compile_model=False, use_cuda_graphs=False)
+    stub = SimpleNamespace(default_batch_size=1, default_steps=1, get_fast_sampler=lambda **kw: sampler)
+    monkeypatch.setattr(api, "load_model", lambda *a, **kw: stub)
     for item in (mol, Chem.AddHs(mol), original):
         with pytest.raises(RuntimeError, match="captured"):
             api.generate_conformers(item)
@@ -114,6 +117,34 @@ def test_legacy_discrete_timestep_validation():
         list(api.iter_sampled_batches(loaded, [], steps=1))
 
 
+@pytest.mark.parametrize("preloaded", [True, False])
+def test_custom_backbone_fallback_ignores_dense_budget(tmp_path, monkeypatch, preloaded):
+    # Explicit-H ethanol needs 81 dense pairs. A legacy batch of one still fits.
+    cfg = SimpleNamespace(data={}, interpolant={"type": "flow"})
+    loaded = api.LoadedModel(object(), cfg, "custom", tmp_path / "custom.ckpt", torch.device("cpu"))
+    monkeypatch.setattr(api, "load_model", lambda *a, **kw: loaded)
+
+    def legacy(loaded, loader, steps):
+        for batch in loader:
+            yield batch, [np.zeros((9, 3))]
+
+    monkeypatch.setattr(api, "iter_sampled_batches", legacy)
+    model = loaded if preloaded else loaded.checkpoint
+    (mol,) = api.generate_conformers("CCO", 1, model=model, batch_atoms=1, steps=1, device="cpu")
+    assert mol.GetProp("loqi_engine") == "legacy"
+    assert mol.GetNumConformers() == 1
+
+
+def test_dense_preflight_checks_padded_size_before_featurizing(tmp_path, monkeypatch):
+    loaded = api.LoadedModel(object(), SimpleNamespace(data={}), "dense", tmp_path, torch.device("cpu"))
+    sampler = SimpleNamespace(compile_model=False, use_cuda_graphs=True)
+    monkeypatch.setattr(loaded, "get_fast_sampler", lambda **kw: sampler)
+    monkeypatch.setattr(api.featurize, "mols_to_data_list", lambda *a, **kw: pytest.fail("premature allocation"))
+    # A 9-atom graph fits in 100 pairs before padding, but its 16-atom bucket does not.
+    with pytest.raises(ValueError, match="edge budget"):
+        api.generate_conformers("CCO", 1, model=loaded, batch_atoms=2, steps=1)
+
+
 def test_legacy_irmsd_uses_source_indices(tmp_path, monkeypatch):
     from scripts import sample_conformers as script
 
@@ -145,3 +176,46 @@ def test_legacy_irmsd_uses_source_indices(tmp_path, monkeypatch):
     script.main()
     smiles = [Chem.MolToSmiles(mol) for mol in Chem.SDMolSupplier(str(output))]
     assert sorted(smiles) == sorted(["C", "[13CH4]", "[NH4+]"])
+
+
+def test_failed_seeded_generation_restores_rng():
+    import random
+
+    before = (random.getstate(), np.random.get_state(), torch.random.get_rng_state())
+    with pytest.raises(ValueError, match="Unsupported element"):
+        api.generate_conformers("[He]", seed=314, device="cpu")
+    assert random.getstate() == before[0]
+    np.testing.assert_equal(np.random.get_state(), before[1])
+    assert torch.equal(torch.random.get_rng_state(), before[2])
+
+
+@pytest.mark.parametrize("options", [
+    {"batch_atoms": 0}, {"steps": 2.5}, {"n_conformers": [1.5]}, {"max_cuda_graphs": 0},
+    {"n_conformers": True}, {"n_conformers": 0.5}, {"seed": -1}, {"seed": 2**32},
+])
+def test_reject_invalid_sampling_arguments_before_loading(options, monkeypatch):
+    monkeypatch.setattr(api, "load_model", lambda *a, **kw: pytest.fail("should validate first"))
+    with pytest.raises(ValueError):
+        api.generate_conformers("CCO", **options)
+
+
+def test_no_add_hs_retains_explicit_smi_hydrogens():
+    mol, _ = api.featurize.prepare_molecule("[H]OC([H])([H])[H]", add_hs=False)
+    assert mol.GetNumAtoms() == 6
+    with pytest.warns(UserWarning, match="Disconnected"):
+        salt, _ = api.featurize.prepare_molecule("[H]O[H].[Cl-]", add_hs=False)
+    assert salt.GetNumAtoms() == 4
+
+
+def test_release_sampler_cache_keeps_checkpoint(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(api, "can_use_fast_dense_engine", lambda model: True)
+    monkeypatch.setattr(api, "FastDenseSampler", lambda *a, **kw: Mock())
+    original = object()
+    loaded = api.LoadedModel(original, SimpleNamespace(data={}), "test", tmp_path, torch.device("cpu"))
+    first = loaded.get_fast_sampler()
+    loaded.clear_sampler_cache()
+    first.clear_cuda_graphs.assert_called_once()
+    assert loaded.model is original
+    assert loaded.get_fast_sampler() is not first

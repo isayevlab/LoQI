@@ -12,23 +12,6 @@ from megalodon.metrics.molecule_metrics_aimnet2 import MoleculeAIMNet2Metrics, i
 from megalodon.metrics.preserved_stereo import StereoMetrics
 
 
-def mean_available_metrics(metrics, device):
-    """Average observed rank-level metrics, excluding empty-rank NaNs.
-
-    Every rank must supply the same keys, including unavailable measurements.
-    If no rank observed a metric, retain NaN instead of reporting a false zero.
-    """
-    if not metrics or not torch.distributed.is_initialized():
-        return metrics
-    keys = sorted(metrics)
-    values = torch.tensor([metrics[key] for key in keys], device=device, dtype=torch.float64)
-    available = torch.isfinite(values)
-    totals = torch.stack((torch.where(available, values, 0.0), available.to(values.dtype)))
-    torch.distributed.all_reduce(totals)
-    means = totals[0] / totals[1]
-    return dict(zip(keys, means.tolist()))
-
-
 def convert_coords_to_np(out):
     """
     Converts the output dictionary containing 'x' (coordinates) and 'batch' (molecule indices)
@@ -68,8 +51,7 @@ def write_coords_to_mol(mol, coord):
 
     coords = np.asarray(coord)
 
-    for i in range(rdkit_mol.GetNumAtoms()):
-        conf.SetAtomPosition(i, (float(coords[i][0]), float(coords[i][1]), float(coords[i][2])))
+    conf.SetPositions(np.ascontiguousarray(coords, dtype=np.float64))
 
     rdkit_mol.AddConformer(conf)
 
@@ -77,19 +59,10 @@ def write_coords_to_mol(mol, coord):
 
 
 class ConformerEvaluationCallback(pl.Callback):
-    """
-    Callback for evaluating generated molecules on various metrics.
+    """Evaluate a bounded global panel of generated and reference pairs.
 
-    Args:
-        n_graphs (int): Number of molecules to generate for evaluation.
-        batch_size (int): Batch size for molecule generation.
-        timesteps (Optional[int]): Number of timesteps for sampling.
-        train_smiles (Optional[List[str]]): Training dataset SMILES strings for calculating similarity and novelty.
-        statistics (Optional[Dict]): Precomputed dataset statistics.
-        compute_2D_metrics (bool): Whether to compute 2D metrics.
-        compute_3D_metrics (bool): Whether to compute 3D metrics.
-        compute_dihedrals (bool): Whether to compute dihedral angles in 3D metrics.
-        compute_train_data_metrics (bool): Whether to compute train data metrics (similarity and novelty).
+    The panel uses validation dataset positions before sharding. All metrics
+    are calculated over the same panel and then shared with every rank.
     """
 
     def __init__(
@@ -113,6 +86,7 @@ class ConformerEvaluationCallback(pl.Callback):
         self.scale_coords = 1.0 if scale_coords is None else scale_coords
         self.molecules = []
         self.reference_molecules = []
+        self.record_ids = []
         self.max_molecules = max_molecules
         self.timesteps = timesteps
         self.compute_3D_metrics = compute_3D_metrics
@@ -192,40 +166,78 @@ class ConformerEvaluationCallback(pl.Callback):
             results.update(energy_res)
 
         if self.compute_stereo_metrics:
-            streo_metrics = StereoMetrics()
-            stereo_res = streo_metrics(molecules, reference_molecules)
+            stereo_res = StereoMetrics()(molecules, reference_molecules)
             results.update(stereo_res)
         return results
 
-    def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx,
-            dataloader_idx=0):
-        if len(self.molecules) < self.max_molecules:
-            batch.pos = None
-            out = pl_module.sample(batch=batch, timesteps=self.timesteps, pre_format=False)
-            out["x"] = self.scale_coords * out["x"]
-            coords_list = convert_coords_to_np(out)
-            molecules = [write_coords_to_mol(mol, coord) for mol, coord in
-                         zip(batch["mol"], coords_list)]
-            self.molecules.extend(molecules)
-            self.reference_molecules.extend(batch["mol"])
+    def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
+        # The ID is assigned before sharding. A partial final batch must not
+        # expand the requested panel or include padding from another rank.
+        record_ids = getattr(batch, "record_id", None)
+        if record_ids is None:
+            remaining = self.max_molecules - len(self.molecules)
+            selected = range(min(len(batch.mol), remaining))
+        else:
+            record_ids = record_ids.tolist()
+            selected = [i for i, record_id in enumerate(record_ids) if record_id < self.max_molecules]
+        if not selected:
+            return
+        batch.pos = None
+        out = pl_module.sample(batch=batch, timesteps=self.timesteps, pre_format=False)
+        out["x"] = self.scale_coords * out["x"]
+        coords = convert_coords_to_np(out)
+        for index in selected:
+            reference = batch.mol[index]
+            self.molecules.append(write_coords_to_mol(reference, coords[index]))
+            self.reference_molecules.append(reference)
+            if record_ids is not None:
+                self.record_ids.append(record_ids[index])
+
+    @torch.inference_mode(False)
+    def _evaluate_panel(self, device):
+        """Evaluate the bounded global panel once, including empty shards.
+
+        Rank medians and distribution distances cannot be averaged. Gather
+        double-precision RDKit records on rank zero and broadcast the resulting
+        scalars so every checkpoint callback sees the same measurements.
+        """
+        dist = torch.distributed
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            return self.evaluate_molecules(self.molecules, self.reference_molecules, device)
+
+        flags = Chem.PropertyPickleOptions.AllProps | Chem.PropertyPickleOptions.CoordsAsDouble
+        ids = self.record_ids or [None] * len(self.molecules)
+        local = [(record_id, mol.ToBinary(flags), ref.ToBinary(flags))
+                 for record_id, mol, ref in zip(ids, self.molecules, self.reference_molecules, strict=True)]
+        shards = [None] * dist.get_world_size() if dist.get_rank() == 0 else None
+        dist.gather_object(local, shards, dst=0)
+        payload = [None, None]
+        if shards is not None:
+            try:
+                # Other Lightning loaders may repeat records for distributed
+                # padding. Keep the first occurrence of each dataset position.
+                unique = {}
+                for shard in shards:
+                    for record_id, mol, ref in shard:
+                        key = len(unique) if record_id is None else record_id
+                        unique.setdefault(key, (mol, ref))
+                pairs = [unique[key] for key in sorted(unique)[:self.max_molecules]]
+                generated = [Chem.Mol(mol) for mol, _ in pairs]
+                references = [Chem.Mol(ref) for _, ref in pairs]
+                payload[0] = self.evaluate_molecules(generated, references, device)
+            except Exception as exc:
+                # No worker should wait indefinitely if the shared evaluation fails.
+                payload[1] = f"{type(exc).__name__}: {exc}"
+        dist.broadcast_object_list(payload, src=0)
+        if payload[1] is not None:
+            raise RuntimeError(f"Distributed conformer evaluation failed: {payload[1]}")
+        return payload[0]
 
     def on_validation_epoch_end(self, trainer, pl_module):
-        """
-        Called at the end of the validation epoch to evaluate molecules and log metrics.
-
-        Args:
-            trainer: PyTorch Lightning trainer instance.
-            pl_module: PyTorch Lightning module instance.
-        """
-        results = self.evaluate_molecules(self.molecules, self.reference_molecules,
-                                          pl_module.device)
-        if self.compute_energy_metrics:
-            energy_keys = MoleculeAIMNet2Metrics.empty_values(
-                self.energy_metrics_args["opt_metrics"], True)
-            results.update(mean_available_metrics(
-                {key: results[key] for key in energy_keys}, pl_module.device))
-        self.molecules = []
-        self.reference_molecules = []
-        # Empty and populated evaluations can insert identical keys in different
-        # orders. Lightning reduces each logged value separately: order must match.
-        pl_module.log_dict(dict(sorted(results.items())), sync_dist=True)
+        try:
+            results = self._evaluate_panel(pl_module.device)
+        finally:
+            self.molecules.clear()
+            self.reference_molecules.clear()
+            self.record_ids.clear()
+        pl_module.log_dict(dict(sorted(results.items())), sync_dist=False)

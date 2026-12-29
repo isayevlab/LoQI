@@ -1,23 +1,22 @@
 import time
 from pathlib import Path
-from copy import deepcopy
-from typing import Dict
 
 import numpy as np
 import torch
 from rdkit import Chem
-from torch import Tensor
-from torch import nn
+from torch import Tensor, nn
 
 from megalodon.inference.runtime import inference_lock
 from megalodon.metrics.aimnet2.check_topology import check_topology
-from megalodon.metrics.aimnet2.dsopt import group_opt
+from megalodon.metrics.aimnet2.dsopt import group_opt, validate_fire_options
 from megalodon.metrics.aimnet2.pair_geometry import (
-    compute_bond_lengths_diff,
     compute_bond_angles_diff,
+    compute_bond_lengths_diff,
     compute_torsion_angles_diff,
 )
 from megalodon.metrics.preserved_stereo import prepare_mol_for_conformer_eval
+
+EV_TO_KCAL_PER_MOL = 23.060547830619026
 
 
 def is_valid(mol, verbose=False):
@@ -67,11 +66,15 @@ def collect_geometry(pairs, compute_function):
     diff_sums = {}
     results = []
 
-    for idx, pair in enumerate(pairs):
+    for pair in pairs:
         if is_valid(pair[0]) and is_valid(pair[1]):
             init = Chem.Mol(pair[0])
             opt = Chem.Mol(pair[1])
-            result = compute_function((init, opt))
+            try:
+                result = compute_function((init, opt))
+            except ValueError:
+                # A degenerate angle or torsion provides no usable observation.
+                continue
             # Small molecules legitimately have no angles or torsions. They
             # contribute no observations, not a fabricated zero difference.
             result = {k: v for k, v in result.items() if len(v[0]) and v[1] > 0}
@@ -79,7 +82,6 @@ def collect_geometry(pairs, compute_function):
                 continue
             values = torch.cat([torch.as_tensor(v[0]) for v in result.values()])
             if not torch.isfinite(values).all():
-                print(f"Skipping molecule {idx} due to invalid result.")
                 continue
             results.append(result)
 
@@ -164,7 +166,7 @@ def prepare_for_aimnet(rdkit_molecules, device="cpu"):
     atoms = np.zeros((n_mols, max_n_atoms), dtype=np.int64)
     charges = np.empty((n_mols,), dtype=np.int64)
 
-    for idx, (mol, pos) in enumerate(zip(rdkit_molecules, coords_list)):
+    for idx, (mol, pos) in enumerate(zip(rdkit_molecules, coords_list, strict=True)):
         n_atoms = pos.shape[0]
         coordinates[idx, :n_atoms] = pos
         atoms[idx, :n_atoms] = [atom.GetAtomicNum() for atom in mol.GetAtoms()]
@@ -259,19 +261,18 @@ class Forces(nn.Module):
         self.y = y
         self.key_out = key_out
 
-    def forward(self, data: Dict[str, Tensor]) -> Dict[str, Tensor]:
-        prev = torch.is_grad_enabled()
-        torch.set_grad_enabled(True)
-        data[self.x].requires_grad_(True)
-        data = self.module(data)
-        y = data[self.y]
-        g = torch.autograd.grad([y.sum()], [data[self.x]], create_graph=self.training)[0]
-        assert g is not None
-        data[self.key_out] = -g
-        torch.set_grad_enabled(prev)
-        return data
+    def forward(self, data: dict[str, Tensor]) -> dict[str, Tensor]:
+        # Keep force derivatives and energies at the potential's precision
+        # even inside a mixed-precision Lightning evaluation loop.
+        with torch.enable_grad(), torch.autocast(data[self.x].device.type, enabled=False):
+            data[self.x].requires_grad_(True)
+            data = self.module(data)
+            g = torch.autograd.grad(data[self.y].sum(), data[self.x], create_graph=self.training)[0]
+            data[self.key_out] = -g
+            return data
 
 
+@torch.inference_mode(False)
 def load_aimnet2_module(model_path, device="cpu"):
     """Load AIMNet2, preferring direct TorchScript loading for .jpt artifacts."""
     model_path = Path(model_path)
@@ -289,15 +290,18 @@ class MoleculeAIMNet2Metrics:
     Compute 3D metrics for molecules, including bond lengths, angles, and torsions.
     """
 
+    @torch.inference_mode(False)
     def __init__(self, model_path, batchsize, opt_metrics=False, device="cpu", opt_params=None,
                  chunked=True):
-        self.model = Forces(load_aimnet2_module(model_path, device=device)).to(device).eval()
         self.opt_metrics = opt_metrics
         self.opt_params = opt_params or {}
+        validate_fire_options(self.opt_params.get("fmax", 2e-3), self.opt_params.get("max_nstep", 5000), batchsize)
+        self.model = Forces(load_aimnet2_module(model_path, device=device)).to(device).eval()
         self.device = device
         self.batchsize = batchsize
         self.chunked = chunked
 
+    @torch.inference_mode(False)
     @torch.no_grad()
     def __call__(self, molecules, reference_molecules=None, return_molecules=False):
         """
@@ -321,12 +325,13 @@ class MoleculeAIMNet2Metrics:
                 torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
 
     def _evaluate_impl(self, molecules, reference_molecules=None, return_molecules=False):
+        if reference_molecules is not None and len(molecules) != len(reference_molecules):
+            raise ValueError("Molecule lists must have the same length.")
         valid = [is_valid(mol) for mol in molecules]
-        valid_molecules = [mol for mol, val in zip(molecules, valid) if val]
+        valid_molecules = [mol for mol, val in zip(molecules, valid, strict=True) if val]
 
         if reference_molecules is not None:
-            assert len(molecules) == len(reference_molecules)
-            reference_molecules = [mol for mol, val in zip(reference_molecules, valid) if val]
+            reference_molecules = [mol for mol, val in zip(reference_molecules, valid, strict=True) if val]
 
         if not valid_molecules:
             metrics = self.empty_values(self.opt_metrics, reference_molecules is not None)
@@ -341,57 +346,51 @@ class MoleculeAIMNet2Metrics:
             valid_molecules, device=self.device, chunked=chunked
         )
 
-
-        energy, max_forces = torch.zeros(len(valid_molecules), device=self.device, dtype=torch.double), torch.zeros(len(valid_molecules), device=self.device, dtype=torch.float)
-
-        for chunk, chunk_idxs in zip(aimnet2_chunks, aimnet2_idxs):
+        energy = torch.empty(len(valid_molecules), device=self.device, dtype=torch.double)
+        max_forces = torch.empty_like(energy, dtype=torch.float)
+        for chunk, chunk_idxs in zip(aimnet2_chunks, aimnet2_idxs, strict=True):
             idxs = torch.tensor(chunk_idxs, dtype=torch.long, device=self.device)
             e, f = self.calculate_energy_forces_batched(chunk)
-            max_f_norm = (f * (chunk["numbers"] != 0).unsqueeze(-1)).norm(dim=2).max(dim=1).values
-            energy[idxs] = e
-            max_forces[idxs] = max_f_norm
+            masked = f.masked_fill((chunk["numbers"] == 0).unsqueeze(-1), 0)
+            energy[idxs] = e.double()
+            max_forces[idxs] = masked.norm(dim=2).amax(dim=1).float()
 
-        metrics = {
-            "avg_max_forces": max_forces.mean().item(),
-            "median_max_forces": torch.median(max_forces).item(),
-        }
-
+        metrics = self.empty_values(self.opt_metrics, reference_molecules is not None)
         ref_energy = None
-        ref_forces = None
-
-        if reference_molecules is not None:
-            aimnet2_idxs_ref, aimnet2_chunks_ref = prepare_for_aimnet_chunked(
+        if reference_molecules is None:
+            finite = max_forces[torch.isfinite(max_forces)]
+            metrics["max_forces_count"] = finite.numel()
+            if finite.numel():
+                metrics["avg_max_forces"] = finite.mean().item()
+                metrics["median_max_forces"] = finite.median().item()
+        else:
+            ref_idxs, ref_chunks = prepare_for_aimnet_chunked(
                 reference_molecules, device=self.device, chunked=chunked
             )
-            ref_energy = torch.zeros(len(valid_molecules), device=self.device, dtype=torch.double)
-
-            for chunk, chunk_idxs in zip(aimnet2_chunks_ref, aimnet2_idxs_ref):
+            ref_energy = torch.empty_like(energy)
+            for chunk, chunk_idxs in zip(ref_chunks, ref_idxs, strict=True):
                 idxs = torch.tensor(chunk_idxs, dtype=torch.long, device=self.device)
-                e, f = self.calculate_energy_forces_batched(chunk)
-                ref_energy[idxs] = e
-
-            ev2kcalpermol = 23.060547830619026
-            metrics = {
-                "mean_relative_energy": ((energy - ref_energy) * ev2kcalpermol).mean().item(),
-                "median_relative_energy": torch.median((energy - ref_energy) * ev2kcalpermol).item(),
-            }
-            
+                e, _ = self.calculate_energy_forces_batched(chunk)
+                ref_energy[idxs] = e.double()
+            relative = (energy - ref_energy) * EV_TO_KCAL_PER_MOL
+            finite = relative[torch.isfinite(relative)]
+            metrics["relative_energy_count"] = finite.numel()
+            if finite.numel():
+                metrics["mean_relative_energy"] = finite.mean().item()
+                metrics["median_relative_energy"] = finite.median().item()
 
         if self.opt_metrics:
-            start_time = time.time()
-            valid_molecules, opt_molecules, res_energy = self.compute_optimized_metrics(aimnet2_chunks, aimnet2_idxs, valid_molecules, energy, metrics,
-                                           ref_energy=ref_energy)
-            
-            end_time = time.time()  # End timing
-            metrics["opt_total_time"] = end_time - start_time
-            
+            start_time = time.perf_counter()
+            valid_molecules, opt_molecules, res_energy = self.compute_optimized_metrics(
+                aimnet2_chunks, aimnet2_idxs, valid_molecules, energy, metrics, ref_energy=ref_energy
+            )
+            metrics["opt_total_time"] = time.perf_counter() - start_time
+
         if return_molecules:
             if self.opt_metrics:
                 return metrics, valid_molecules, opt_molecules, res_energy
-            else:
-                return metrics, valid_molecules
-        else: 
-            return metrics
+            return metrics, valid_molecules
+        return metrics
 
     def calculate_energy_forces_batched(self, aimnet2_batch):
         """
@@ -432,13 +431,13 @@ class MoleculeAIMNet2Metrics:
             metrics.update(self.empty_values(True, ref_energy is not None))
             return [], [], torch.empty_like(energy)
 
-        opt_molecules = deepcopy(valid_molecules)
-        opt_energy = torch.zeros_like(energy)
-        opt_converged = torch.zeros_like(energy, dtype=torch.long)
+        opt_molecules = [Chem.Mol(mol) for mol in valid_molecules]
+        opt_energy = torch.empty_like(energy, dtype=torch.double)
+        opt_converged = torch.zeros_like(energy, dtype=torch.bool)
         opt_n_steps = torch.zeros_like(energy, dtype=torch.long)
 
-        for chunk, chunk_idxs in zip(aimnet2_chunk, aimnet2_idxs):
-            converged, res_coord, res_energy, _, n_steps = group_opt(
+        for chunk, chunk_idxs in zip(aimnet2_chunk, aimnet2_idxs, strict=True):
+            converged, res_coord, res_energy, forces, n_steps = group_opt(
                 self.model,
                 chunk["coord"],
                 chunk["numbers"],
@@ -447,87 +446,93 @@ class MoleculeAIMNet2Metrics:
                 batchsize=self.batchsize,
                 **self.opt_params,
             )
-
-            res_coord = res_coord.cpu().detach().numpy()
-
-
-            for idx_conf, idx_mol in enumerate(chunk_idxs):
-                mol = opt_molecules[idx_mol]
-                conformer = mol.GetConformer()
-                for i in range(mol.GetNumAtoms()):
-                    conformer.SetAtomPosition(i, res_coord[idx_conf, i].tolist())
+            finite = (
+                torch.isfinite(res_energy)
+                & torch.isfinite(res_coord).all((1, 2))
+                & torch.isfinite(forces).all((1, 2))
+            )
             idxs = torch.tensor(chunk_idxs, dtype=torch.long, device=self.device)
-            opt_converged[idxs] = converged
-            opt_energy[idxs] = res_energy
+            opt_converged[idxs] = converged.bool() & finite
+            opt_energy[idxs] = res_energy.double().masked_fill(~finite, torch.nan)
             opt_n_steps[idxs] = n_steps
+            coordinates = res_coord.detach().cpu().numpy()
+            for index, positions, ok in zip(chunk_idxs, coordinates, finite.tolist(), strict=True):
+                # Keep the input in its original slot on failure. NaN energy
+                # distinguishes that slot from an optimized conformer.
+                if ok:
+                    mol = opt_molecules[index]
+                    mol.GetConformer().SetPositions(positions[:mol.GetNumAtoms()].astype(np.float64))
 
-        pairs = list(zip(valid_molecules, opt_molecules))
-        ev2kcalpermol = 23.060547830619026
-        bond_diff = compute_distance(pairs, 1, compute_bond_lengths_diff)
-        angle_diff = compute_distance(pairs, 2, compute_bond_angles_diff)
-        torsion_diff = compute_distance(pairs, 3, compute_torsion_angles_diff)
-
+        successful = torch.isfinite(opt_energy)
+        success_flags = successful.tolist()
+        pairs = [
+            (start, end)
+            for start, end, ok in zip(valid_molecules, opt_molecules, success_flags, strict=True)
+            if ok
+        ]
         topology_mask = torch.tensor(
-            [check_topology_wrapper(mol) for mol in opt_molecules],
+            [ok and check_topology_wrapper(mol) for ok, mol in zip(success_flags, opt_molecules, strict=True)],
             dtype=torch.bool,
             device=self.device,
         )
-        has_preserved = bool(topology_mask.any().item())
-        if has_preserved:
-            energy_drop = (energy - opt_energy)[topology_mask] * ev2kcalpermol
-            avg_energy_drop = energy_drop.mean().item()
-            median_energy_drop = torch.median(energy_drop).item()
-        else:
-            avg_energy_drop = float("nan")
-            median_energy_drop = float("nan")
+        energy_drop = (energy - opt_energy) * EV_TO_KCAL_PER_MOL
+        drops = energy_drop[topology_mask & torch.isfinite(energy_drop)]
+        n_converged = int(opt_converged.sum().item())
+        n_attempted = len(valid_molecules)
         metrics.update({
-            "opt_converged": opt_converged.float().mean().item(),
-            # opt_converged stores 0/1 flags, not positional indices.
-            # Using the last local `converged` tensor here can trigger out-of-bounds
-            # indexing for single-molecule cases (e.g., value 1 with size 1).
-            "opt_steps": (
-                opt_n_steps[opt_converged.bool()].float().mean().item()
-                if opt_converged.bool().any()
-                else 0.0
-            ),
+            "opt_attempted_count": n_attempted,
+            "opt_converged_count": n_converged,
+            "opt_failed_count": n_attempted - len(pairs),
+            "opt_capped_count": len(pairs) - n_converged,
+            "opt_converged": n_converged / n_attempted,
+            "opt_steps": opt_n_steps[opt_converged].float().mean().item() if n_converged else float("nan"),
             "preserved_topology": topology_mask.float().mean().item(),
-            "opt_avg_energy_drop": avg_energy_drop,
-            "opt_median_energy_drop": median_energy_drop,
-            "opt_bond_lengths_diff": bond_diff,
-            "opt_bond_angles_diff": angle_diff,
-            "opt_dihedrals_diff": torsion_diff,
+            "opt_energy_drop_count": drops.numel(),
+            "opt_avg_energy_drop": drops.mean().item() if drops.numel() else float("nan"),
+            "opt_median_energy_drop": drops.median().item() if drops.numel() else float("nan"),
+            "opt_bond_lengths_diff": compute_distance(pairs, 1, compute_bond_lengths_diff),
+            "opt_bond_angles_diff": compute_distance(pairs, 2, compute_bond_angles_diff),
+            "opt_dihedrals_diff": compute_distance(pairs, 3, compute_torsion_angles_diff),
         })
 
         if ref_energy is not None:
-            if has_preserved:
-                rel_opt = (opt_energy - ref_energy)[topology_mask] * ev2kcalpermol
-                metrics["opt_median_relative_energy"] = torch.median(rel_opt).item()
-                metrics["opt_min_conformers"] = (rel_opt < 0.1).sum().item() / len(valid_molecules)
-                metrics["opt_better_min_conformers"] = (rel_opt < -0.1).sum().item() / len(valid_molecules)
-            else:
-                metrics["opt_median_relative_energy"] = float("nan")
-                metrics["opt_min_conformers"] = 0.0
-                metrics["opt_better_min_conformers"] = 0.0
+            # Retain the historical lower median over bonded-distance passes,
+            # including capped optimizations. Report converged pairs separately.
+            relative = (opt_energy - ref_energy) * EV_TO_KCAL_PER_MOL
+            eligible = topology_mask & torch.isfinite(relative)
+            rel_opt = relative[eligible]
+            rel_conv = relative[eligible & opt_converged]
+            metrics["opt_relative_energy_count"] = rel_opt.numel()
+            metrics["opt_relative_energy_converged_count"] = rel_conv.numel()
+            metrics["opt_median_relative_energy"] = rel_opt.median().item() if rel_opt.numel() else float("nan")
+            metrics["opt_median_relative_energy_converged"] = (
+                rel_conv.median().item() if rel_conv.numel() else float("nan")
+            )
+            # Historical hit rates use all attempted structures as denominator.
+            metrics["opt_min_conformers"] = (rel_opt < 0.1).sum().item() / n_attempted
+            metrics["opt_better_min_conformers"] = (rel_opt < -0.1).sum().item() / n_attempted
         return valid_molecules, opt_molecules, opt_energy
 
     @staticmethod
     def empty_values(opt_metrics=False, has_reference=False):
-        """Same keys as a populated evaluation, with unavailable values as NaN.
+        """Same keys as a populated evaluation, with zero counts and unavailable values as NaN.
 
         Stable keys let every DDP rank participate in the same reductions.
         Missing measurements must not look like perfect (zero-error) results.
         """
-        keys = (["mean_relative_energy", "median_relative_energy"] if has_reference
-                else ["avg_max_forces", "median_max_forces"])
+        keys = (["mean_relative_energy", "median_relative_energy", "relative_energy_count"] if has_reference
+                else ["avg_max_forces", "median_max_forces", "max_forces_count"])
         if opt_metrics:
-            keys += ["opt_converged", "opt_steps", "preserved_topology",
+            keys += ["opt_attempted_count", "opt_converged_count", "opt_capped_count", "opt_failed_count",
+                     "opt_converged", "opt_steps", "preserved_topology", "opt_energy_drop_count",
                      "opt_avg_energy_drop", "opt_median_energy_drop",
                      "opt_bond_lengths_diff", "opt_bond_angles_diff",
                      "opt_dihedrals_diff", "opt_total_time"]
             if has_reference:
                 keys += ["opt_median_relative_energy", "opt_min_conformers",
-                         "opt_better_min_conformers"]
-        return dict.fromkeys(keys, float("nan"))
+                         "opt_better_min_conformers", "opt_relative_energy_count",
+                         "opt_median_relative_energy_converged", "opt_relative_energy_converged_count"]
+        return {key: 0 if key.endswith("_count") else float("nan") for key in keys}
 
     @staticmethod
     def default_values():

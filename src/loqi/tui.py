@@ -52,10 +52,10 @@ __all__ = [
 
 @dataclass
 class TuiConfig:
-    """Interactive session configuration with full LoQI v1.1.0 parameter parity."""
+    """Interactive session configuration and matching CLI arguments."""
 
     smiles_list: list[str] = field(default_factory=lambda: [DEFAULT_TUI_SMILES])
-    names: list[str] = field(default_factory=lambda: ["thalidomide"])
+    names: list[str] = field(default_factory=list)
     model: str = DEFAULT_MODEL
     device: str = "auto"
     n_confs: int = 10
@@ -78,11 +78,15 @@ class TuiConfig:
     sort_by_energy: bool = True
     input_file: str | None = None
     file_records: list[InputRecord] = field(default_factory=list)
+    file_warnings: list[str] = field(default_factory=list)
 
     def load_file(self, path: Path) -> None:
-        records = [r for r in load_input_records(input_path=path) if r.smiles]
+        parsed = load_input_records(input_path=path)
+        warnings = [f"Skipped row {r.source_row} ({r.name!r}): {r.error}" for r in parsed if r.error]
+        records = [r for r in parsed if not r.error]
         if not records:
-            raise ValueError("No input molecules in file.")
+            raise ValueError("\n".join(warnings) or "No input molecules in file.")
+        self.file_warnings = warnings
         self.input_file = str(path)
         self.file_records = records
         self.smiles_list = [r.smiles for r in records]
@@ -92,6 +96,7 @@ class TuiConfig:
         if items != self.smiles_list:
             self.input_file = None
             self.file_records = []
+            self.file_warnings = []
             self.smiles_list = items
             self.names = list(items)
         if not items:
@@ -99,7 +104,7 @@ class TuiConfig:
 
     def to_cli_command(self, output: str = "conformers.sdf") -> str:
         """Format the exact equivalent ``loqi sample ...`` CLI invocation."""
-        parts = ["loqi", "sample"]
+        parts = ["loqi", "sample", "--topology-check", "--stereo-check"]
         if self.input_file:
             parts.extend(["--input", shlex.quote(self.input_file)])
         else:
@@ -114,7 +119,7 @@ class TuiConfig:
             parts.extend(["--n-confs", str(self.n_confs)])
         if self.steps != 25 and self.model != "loqi":
             parts.extend(["--steps", str(self.steps)])
-        if self.solver != "euler":
+        if self.solver != "euler" and self.fast and self.model != "loqi":
             parts.extend(["--solver", self.solver])
         if self.precision != "auto":
             parts.extend(["--precision", self.precision])
@@ -133,9 +138,9 @@ class TuiConfig:
         if self.batch_atoms is not None:
             parts.extend(["--batch-atoms", str(self.batch_atoms)])
         if self.relax:
-            parts.append("--relax")
-            if abs(self.relax_fmax - 0.05) > 1e-9:
-                parts.extend(["--relax-fmax", f"{self.relax_fmax:g}"])
+            parts.extend(["--relax", "--keep-invalid"])
+            if self.relax_fmax != 0.05:
+                parts.extend(["--relax-fmax", str(self.relax_fmax)])
             if self.relax_steps != 250:
                 parts.extend(["--relax-steps", str(self.relax_steps)])
             if self.relax_batch_size != 64:
@@ -144,8 +149,8 @@ class TuiConfig:
                 parts.append("--no-sort-by-energy")
         if self.irmsd:
             parts.append("--irmsd")
-            if abs(self.irmsd_rthr - 0.125) > 1e-9:
-                parts.extend(["--irmsd-rthr", f"{self.irmsd_rthr:g}"])
+            if self.irmsd_rthr != 0.125:
+                parts.extend(["--irmsd-rthr", str(self.irmsd_rthr)])
         return " ".join(parts)
 
 
@@ -162,6 +167,7 @@ class MoleculeResult:
     has_stereo: bool
     stereo_ok: list[bool]
     n_failed: int
+    reference_smiles: str | None = None
 
 
 @dataclass
@@ -176,6 +182,9 @@ class TuiRunResult:
     total_time_s: float
     relax_stats: RelaxationStats | None
     warnings: list[str] = field(default_factory=list)
+    n_generated: int | None = None
+    solver: str = ""
+    input_file: str | None = None
 
     @property
     def total_conformers(self) -> int:
@@ -183,7 +192,8 @@ class TuiRunResult:
 
     @property
     def throughput_conf_per_s(self) -> float:
-        return self.total_conformers / max(self.gen_time_s, 1e-6)
+        count = self.n_generated if self.n_generated is not None else self.total_conformers
+        return count / max(self.gen_time_s, 1e-6)
 
 
 def execute_pipeline(
@@ -193,14 +203,22 @@ def execute_pipeline(
     on_status: Callable[[str], None] | None = None,
 ) -> TuiRunResult:
     """Run generation -> optional AIMNet2 relax -> optional iRMSD -> topology & stereo analysis."""
-    warn_list: list[str] = []
+    warn_list = list(cfg.file_warnings)
     status = on_status or (lambda _msg: None)
 
+    if not 0 <= cfg.seed < 2**32:
+        raise ValueError("Seed must be between 0 and 2**32 - 1.")
+    if min(cfg.n_confs, cfg.steps, cfg.relax_steps, cfg.relax_batch_size) < 1 or (
+        cfg.batch_atoms is not None and cfg.batch_atoms < 1
+    ):
+        raise ValueError("Conformer counts, steps and batch sizes must be positive.")
+    if not all(math.isfinite(v) and v > 0 for v in (cfg.relax_fmax, cfg.irmsd_rthr)):
+        raise ValueError("Force and iRMSD thresholds must be finite and positive.")
     if cfg.irmsd and importlib.util.find_spec("irmsd") is None:
         raise ImportError("irmsd is required for deduplication; install with `pip install 'loqi[postprocess]'`.")
 
     valid_mols: list[Chem.Mol] = []
-    valid_smiles: list[str] = []
+    valid_smiles: list[tuple[str, str]] = []
     valid_names: list[str] = []
     counts: list[int] = []
     with legacy_stereo_perception():
@@ -210,22 +228,26 @@ def execute_pipeline(
             try:
                 if record is not None and record.mol is not None:
                     m = prepare_rdkit_molecule(record.mol, add_hs=cfg.add_hs)
+                    reference = smi or Chem.MolToSmiles(m)
                 else:
-                    m, _ = prepare_molecule(smi, add_hs=cfg.add_hs)
+                    m, reference = prepare_molecule(smi, add_hs=cfg.add_hs)
             except ValueError as exc:
-                warn_list.append(f"Skipped {name}: {exc}")
+                row = record.source_row if record else idx + 1
+                warn_list.append(f"Skipped row {row} ({name!r}): {exc}")
                 continue
             m.SetProp("_Name", name)
             valid_mols.append(m)
-            valid_smiles.append(smi)
+            valid_smiles.append((smi, reference))
             valid_names.append(name)
             count = record.n_confs if record is not None and record.n_confs is not None else cfg.n_confs
             if count < 1:
                 raise ValueError(f"Conformer count for {name!r} must be at least 1.")
+            if cfg.relax and any(atom.GetTotalNumHs() for atom in m.GetAtoms()):
+                raise ValueError(f"Relaxation requires explicit hydrogens for {name!r}.")
             counts.append(count)
 
     if not valid_mols:
-        raise ValueError("No valid SMILES to sample.")
+        raise ValueError("\n".join(["No valid SMILES to sample.", *warn_list]))
 
     ref_mols = [Chem.Mol(m) for m in valid_mols]
     dev_arg = None if cfg.device == "auto" else cfg.device
@@ -267,7 +289,12 @@ def execute_pipeline(
         on_batch=_on_batch,
     )
     gen_time = time.perf_counter() - t0
+    n_generated = sum(m.GetNumConformers() for m in mols)
+    solver = mols[0].GetProp("loqi_solver") if mols[0].HasProp("loqi_solver") else cfg.solver
     failed_counts = [m.GetIntProp("loqi_failed") if m.HasProp("loqi_failed") else 0 for m in mols]
+    for name, failed in zip(valid_names, failed_counts, strict=True):
+        if failed:
+            warn_list.append(f"{name}: discarded {failed} nonfinite samples.")
 
     energies_per_mol: list[list[float]] | None = None
     relax_stats: RelaxationStats | None = None
@@ -289,6 +316,10 @@ def execute_pipeline(
             warn_list.append(
                 f"AIMNet2 skipped {relax_stats.n_skipped} conformer(s) (e.g., disconnected fragments); kept unrelaxed."
             )
+        if relax_stats.n_failed:
+            warn_list.append(f"AIMNet2 failed for {relax_stats.n_failed} conformer(s). Kept their input coordinates.")
+        if relax_stats.n_capped:
+            warn_list.append(f"{relax_stats.n_capped} conformer(s) reached the step limit without convergence.")
 
     if cfg.irmsd:
         status(f"Deduplicating conformers with iRMSD (rthr={cfg.irmsd_rthr} A)...")
@@ -313,9 +344,9 @@ def execute_pipeline(
         mols = sorted_mols
         energies_per_mol = sorted_e
 
-    status("Checking 3D topology and stereochemistry...")
+    status("Checking bonded distances and strict stereochemistry...")
     mol_results: list[MoleculeResult] = []
-    for idx, (mol, ref, name, smi, n_fail) in enumerate(
+    for idx, (mol, ref, name, (smi, reference), n_fail) in enumerate(
         zip(mols, ref_mols, valid_names, valid_smiles, failed_counts, strict=True)
     ):
         topo_ok = check_mol_topology(mol)
@@ -326,6 +357,7 @@ def execute_pipeline(
             MoleculeResult(
                 name=name,
                 smiles=smi,
+                reference_smiles=reference,
                 mol=mol,
                 energies=mol_e,
                 energy_stats=estats,
@@ -347,13 +379,18 @@ def execute_pipeline(
         total_time_s=total_time,
         relax_stats=relax_stats,
         warnings=warn_list,
+        n_generated=n_generated,
+        solver=solver,
+        input_file=cfg.input_file,
     )
 
 
 def _export_result(result: TuiRunResult, output_path: Path) -> int:
+    if result.input_file and output_path.exists() and output_path.samefile(result.input_file):
+        raise ValueError("Export path would overwrite the input file.")
     mols = [m.mol for m in result.molecules]
     names = [m.name for m in result.molecules]
-    smiles = [m.smiles for m in result.molecules]
+    smiles = [m.reference_smiles or m.smiles for m in result.molecules]
     energies = [m.energies for m in result.molecules] if any(m.energies is not None for m in result.molecules) else None
     norm_e = (
         [
@@ -364,11 +401,14 @@ def _export_result(result: TuiRunResult, output_path: Path) -> int:
         else None
     )
     topo = [m.topology_ok for m in result.molecules]
-    stereo = [m.stereo_ok for m in result.molecules]
+    stereo = [m.stereo_ok if m.has_stereo else [None] * len(m.stereo_ok) for m in result.molecules]
     if output_path.suffix.lower() == ".json":
         payload = {
             "model": result.model_name,
             "device": result.device,
+            "solver": result.solver,
+            "n_confs_generated": result.n_generated,
+            "warnings": result.warnings,
             "gen_time_s": round(result.gen_time_s, 3),
             "relax_time_s": round(result.relax_time_s, 3),
             "total_time_s": round(result.total_time_s, 3),
@@ -376,7 +416,9 @@ def _export_result(result: TuiRunResult, output_path: Path) -> int:
                 {
                     "name": m.name,
                     "smiles": m.smiles,
+                    "reference_smiles": m.reference_smiles or m.smiles,
                     "n_confs": m.mol.GetNumConformers(),
+                    "n_failed": m.n_failed,
                     "min_energy_kcal_mol": m.energy_stats.min_energy,
                     "topology_pass": sum(m.topology_ok),
                     "stereo_pass": sum(m.stereo_ok) if m.has_stereo else None,
@@ -470,7 +512,7 @@ def _render_rich_dashboard(
     table.add_column("#", justify="right", style="bold")
     table.add_column("Energy (kcal/mol)", justify="right")
     table.add_column("ΔE (kcal/mol)", justify="right")
-    table.add_column("Topo", justify="center")
+    table.add_column("Bonds", justify="center")
     table.add_column("Stereo", justify="center")
 
     for i in range(n_confs):
@@ -497,16 +539,12 @@ def _render_rich_dashboard(
     console.print(Columns([table, preview_panel]))
 
     topo_pct = 100.0 * sum(mr.topology_ok) / max(len(mr.topology_ok), 1)
-    stereo_part = (
-        f" | Stereo: {100.0 * sum(mr.stereo_ok) / max(len(mr.stereo_ok), 1):.1f}%"
-        if mr.has_stereo
-        else ""
-    )
+    stereo_part = f" | Stereo: {100.0 * sum(mr.stereo_ok) / max(len(mr.stereo_ok), 1):.1f}%" if mr.has_stereo else ""
     console.print(
         f"[dim]Run: {result.total_conformers} confs in {result.total_time_s:.2f}s "
         f"(gen {result.gen_time_s:.2f}s, {result.throughput_conf_per_s:.1f} conf/s"
         + (f", relax {result.relax_time_s:.2f}s" if result.relax_time_s > 0 else "")
-        + f") | Topo: {topo_pct:.1f}%{stereo_part}[/]"
+        + f") | Solver: {result.solver} | Bond lengths: {topo_pct:.1f}%{stereo_part}[/]"
     )
     for w in result.warnings:
         console.print(f"[yellow]warning:[/] {escape(w)}")
@@ -532,6 +570,12 @@ def _edit_config_interactive(cfg: TuiConfig, ask: Callable[[str], str], emit: Ca
             return False
         raise ValueError(f"Expected boolean (true/false), got {val!r}")
 
+    def _positive_int(value: str) -> int:
+        parsed = int(value)
+        if parsed < 1:
+            raise ValueError("Expected a positive integer.")
+        return parsed
+
     for token in shlex.split(raw):
         if "=" not in token:
             emit(f"Ignored {token!r} (expected key=value).")
@@ -545,9 +589,9 @@ def _edit_config_interactive(cfg: TuiConfig, ask: Callable[[str], str], emit: Ca
             elif key == "device":
                 cfg.device = val
             elif key in {"n_confs", "confs"}:
-                cfg.n_confs = max(1, int(val))
+                cfg.n_confs = _positive_int(val)
             elif key == "steps":
-                cfg.steps = max(1, int(val))
+                cfg.steps = _positive_int(val)
             elif key == "solver":
                 if val not in {"euler", "heun"}:
                     raise ValueError("solver must be 'euler' or 'heun'")
@@ -567,13 +611,13 @@ def _edit_config_interactive(cfg: TuiConfig, ask: Callable[[str], str], emit: Ca
             elif key == "seed":
                 cfg.seed = int(val)
             elif key == "batch_atoms":
-                cfg.batch_atoms = None if val.lower() in {"none", "auto"} else max(1, int(val))
+                cfg.batch_atoms = None if val.lower() in {"none", "auto"} else _positive_int(val)
             elif key == "relax":
                 cfg.relax = _parse_bool(val)
             elif key in {"relax_fmax", "fmax"}:
                 cfg.relax_fmax = float(val)
             elif key in {"relax_steps", "max_nstep"}:
-                cfg.relax_steps = max(1, int(val))
+                cfg.relax_steps = _positive_int(val)
             elif key == "irmsd":
                 cfg.irmsd = _parse_bool(val)
             elif key in {"irmsd_rthr", "rthr"}:
@@ -648,6 +692,7 @@ def run_rich_tui(
         elif cmd in {"c", "config"}:
             _edit_config_interactive(cfg, input_fn, emit)
         elif cmd in {"r", "run"}:
+            result = None
             try:
                 result = pipeline_fn(cfg, model_cache=model_cache, on_status=lambda msg: emit(f"  -> {msg}"))
                 active_mol_idx = 0
@@ -707,6 +752,7 @@ def run_rich_tui(
 
 def _run_textual_tui(cfg: TuiConfig) -> int:
     """Launch full-screen Textual TUI when ``textual`` is installed."""
+    from rich.text import Text
     from textual import work
     from textual.app import App, ComposeResult
     from textual.binding import Binding
@@ -748,13 +794,22 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
                     yield Input(value=", ".join(self.cfg.smiles_list), id="smiles_in")
                     yield Static("", id="smiles_status", markup=False)
                     yield Label("Model:")
-                    yield Select([(m, m) for m in MODELS], value=self.cfg.model, id="model_sel")
+                    models = dict.fromkeys([*MODELS, self.cfg.model])
+                    yield Select(
+                        [(Text(m), m) for m in models], value=self.cfg.model, id="model_sel", allow_blank=False
+                    )
                     yield Label("Solver / Precision:")
-                    yield Select([("euler", "euler"), ("heun", "heun")], value=self.cfg.solver, id="solver_sel")
+                    yield Select(
+                        [("euler", "euler"), ("heun", "heun")],
+                        value=self.cfg.solver,
+                        id="solver_sel",
+                        allow_blank=False,
+                    )
                     yield Select(
                         [("auto", "auto"), ("bf16", "bf16"), ("fp32", "fp32")],
                         value=self.cfg.precision,
                         id="prec_sel",
+                        allow_blank=False,
                     )
                     with Horizontal(classes="row"):
                         yield Label("Confs:", classes="lbl")
@@ -780,6 +835,7 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
                     yield Button("Run Generation (Ctrl+R)", variant="primary", id="run_btn")
                     yield Button("Export conformers.sdf (Ctrl+S)", id="export_btn")
                 with Vertical(id="main"):
+                    yield Select([], prompt="Select molecule", id="molecule_sel", disabled=True)
                     yield DataTable(id="confs_table")
                     yield Static("Press Ctrl+R to generate conformers.", id="preview")
                     yield Log(id="log_panel")
@@ -788,7 +844,7 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
         def on_mount(self) -> None:
             table = self.query_one("#confs_table", DataTable)
             table.cursor_type = "row"
-            table.add_columns("#", "Energy (kcal/mol)", "ΔE (kcal/mol)", "Topology", "Stereo")
+            table.add_columns("#", "Energy (kcal/mol)", "ΔE (kcal/mol)", "Bond lengths", "Strict stereo")
             self._refresh_smiles_preview()
 
         def _refresh_smiles_preview(self) -> None:
@@ -808,6 +864,24 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
             if event.input.id == "smiles_in" and not self.sampling:
                 self._refresh_smiles_preview()
 
+        def on_select_changed(self, event: Select.Changed) -> None:
+            if event.select.id == "model_sel":
+                fixed = event.value == "loqi"
+                solver = self.query_one("#solver_sel", Select)
+                steps = self.query_one("#steps_in", Input)
+                solver.disabled = steps.disabled = fixed
+                if fixed:
+                    solver.value = "euler"
+                    steps.value = "25"
+            elif (
+                event.select.id == "molecule_sel"
+                and self.result is not None
+                and isinstance(event.value, int)
+                and 0 <= event.value < len(self.result.molecules)
+                and event.value != self.active_mol_idx
+            ):
+                self._show_molecule(event.value)
+
         def _sync_cfg_from_widgets(self) -> None:
             raw = self.query_one("#smiles_in", Input).value
             items = [s.strip() for s in raw.split(",") if s.strip()]
@@ -815,9 +889,11 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
             self.cfg.model = str(self.query_one("#model_sel", Select).value)
             self.cfg.solver = str(self.query_one("#solver_sel", Select).value)
             self.cfg.precision = str(self.query_one("#prec_sel", Select).value)
-            self.cfg.n_confs = max(1, int(self.query_one("#nconfs_in", Input).value or "10"))
-            self.cfg.steps = max(1, int(self.query_one("#steps_in", Input).value or "25"))
+            self.cfg.n_confs = int(self.query_one("#nconfs_in", Input).value or "10")
+            self.cfg.steps = int(self.query_one("#steps_in", Input).value or "25")
             self.cfg.seed = int(self.query_one("#seed_in", Input).value or "42")
+            if min(self.cfg.steps, self.cfg.n_confs) < 1 or not 0 <= self.cfg.seed < 2**32:
+                raise ValueError("Use positive counts and a seed between 0 and 2**32 - 1.")
             self.cfg.relax = bool(self.query_one("#relax_sw", Switch).value)
             self.cfg.irmsd = bool(self.query_one("#irmsd_sw", Switch).value)
             self.cfg.compile_model = bool(self.query_one("#compile_sw", Switch).value)
@@ -844,7 +920,11 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
                 log.write_line("No results to export yet.")
                 return
             out = Path("conformers.sdf")
-            n = _export_result(self.result, out)
+            try:
+                n = _export_result(self.result, out)
+            except (ValueError, OSError) as exc:
+                log.write_line(f"Export failed: {exc}")
+                return
             log.write_line(f"Exported {n} conformer(s) to {out.resolve()}")
 
         def action_run_sampling(self) -> None:
@@ -856,6 +936,10 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
                 self.query_one("#log_panel", Log).write_line(f"Invalid input: {exc}")
                 return
             self._set_sampling(True)
+            self.result = None
+            self.query_one("#molecule_sel", Select).disabled = True
+            self.query_one("#confs_table", DataTable).clear()
+            self.query_one("#preview", Static).update("")
             # Widget changes replace the input lists, so each run keeps its
             # original records and settings even if the user edits the form.
             self._run_worker(replace(self.cfg), self.query_one("#log_panel", Log))
@@ -882,11 +966,31 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
 
         def _populate_results(self, res: TuiRunResult) -> None:
             self.result = res
-            table = self.query_one("#confs_table", DataTable)
-            table.clear()
+            log = self.query_one("#log_panel", Log)
+            for warning in res.warnings:
+                log.write_line(f"Warning: {warning}")
             if not res.molecules:
                 return
-            mr = res.molecules[self.active_mol_idx]
+            selector = self.query_one("#molecule_sel", Select)
+            selector.set_options(
+                [
+                    (Text(f"{idx + 1}. {mr.name} ({mr.mol.GetNumConformers()} conformers)"), idx)
+                    for idx, mr in enumerate(res.molecules)
+                ]
+            )
+            selector.value = 0
+            selector.disabled = len(res.molecules) < 2
+            self._show_molecule(0)
+            log.write_line(
+                f"Done: {res.total_conformers} confs in {res.total_time_s:.2f}s "
+                f"({res.throughput_conf_per_s:.1f} conf/s, solver {res.solver})"
+            )
+
+        def _show_molecule(self, index: int) -> None:
+            self.active_mol_idx = index
+            table = self.query_one("#confs_table", DataTable)
+            table.clear()
+            mr = self.result.molecules[index]
             for i in range(mr.mol.GetNumConformers()):
                 e_str = (
                     f"{mr.energies[i]:.3f}"
@@ -894,20 +998,13 @@ def _run_textual_tui(cfg: TuiConfig) -> int:
                     else "—"
                 )
                 rel_vals = mr.energy_stats.relative_energies
-                rel_str = (
-                    f"{rel_vals[i]:.3f}"
-                    if i < len(rel_vals) and math.isfinite(rel_vals[i])
-                    else "—"
-                )
+                rel_str = f"{rel_vals[i]:.3f}" if i < len(rel_vals) and math.isfinite(rel_vals[i]) else "—"
                 t_str = "✓" if (i < len(mr.topology_ok) and mr.topology_ok[i]) else "✗"
                 s_str = "—" if not mr.has_stereo else ("✓" if mr.stereo_ok[i] else "✗")
                 table.add_row(str(i + 1), e_str, rel_str, t_str, s_str)
             best = mr.energy_stats.best_idx or 0
+            table.move_cursor(row=best)
             self.query_one("#preview", Static).update(render_ascii_conformer(mr.mol, conf_id=best))
-            self.query_one("#log_panel", Log).write_line(
-                f"Done: {res.total_conformers} confs in {res.total_time_s:.2f}s "
-                f"({res.throughput_conf_per_s:.1f} conf/s)"
-            )
 
         def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
             if self.result is None or not self.result.molecules:

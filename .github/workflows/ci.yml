@@ -7,6 +7,14 @@ on:
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
+    inputs:
+      gpu:
+        description: "Run CUDA qualification on a configured GPU runner"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -33,7 +41,9 @@ jobs:
         if: matrix.python-version == '3.12'
         run: uv pip install -e ".[app,tui,postprocess]"
       - name: Lint
-        run: ruff check .
+        run: |
+          ruff check .
+          ruff check --isolated --select E9,F821,F822,F823 src scripts data_processing app tests
       - name: Unit tests
         run: pytest -m "not slow"
 
@@ -63,3 +73,67 @@ jobs:
         run: loqi download --model loqi_flow_v1.1.0
       - name: Slow tests
         run: pytest -m slow -s
+      - name: Sample and relax with the installed wheel
+        run: |
+          uv build
+          uv pip install --reinstall-package loqi dist/*.whl
+          cd "$RUNNER_TEMP"
+          loqi sample CCO -n 2 --device cpu --steps 3 --relax --relax-steps 10 --strict -o ethanol.sdf
+          python -c 'from rdkit import Chem; m = list(Chem.SDMolSupplier("ethanol.sdf")); assert len(m) == 2 and all(r.HasProp("Energy_kcal_mol") for r in m)'
+
+  packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Build and check the distribution contents
+        run: |
+          uv build
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess, tarfile, zipfile
+          tracked = set(subprocess.check_output(["git", "ls-files"], text=True).splitlines())
+          with tarfile.open(next(Path("dist").glob("*.tar.gz"))) as archive:
+              paths = {m.name.split("/", 1)[1] for m in archive if m.isfile()}
+          assert not paths - tracked - {"PKG-INFO"}, paths - tracked
+          with zipfile.ZipFile(next(Path("dist").glob("*.whl"))) as wheel:
+              assert {"loqi/configs/loqi.yaml", "loqi/configs/loqi_flow.yaml",
+                      "megalodon/metrics/fpscores.pkl.gz",
+                      "megalodon/metrics/aimnet2/cpcm_model/wb97m_cpcms_v2_0.jpt"} <= set(wheel.namelist())
+          PY
+      - name: Install each artifact outside the source checkout
+        run: |
+          uv venv --clear --python 3.12
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          export PATH="$PWD/.venv/bin:$PATH"
+          uv pip install "torch>=2.8,<2.14" --index-url https://download.pytorch.org/whl/cpu
+          for artifact in dist/*.tar.gz dist/*.whl; do
+            uv pip install --reinstall-package loqi "$artifact"
+            uv pip check
+            (cd "$RUNNER_TEMP" && loqi --version && python -c 'from loqi.api import load_config; assert load_config("loqi_flow.yaml").interpolant.timesteps == 25')
+          done
+
+  gpu:
+    if: github.event_name == 'workflow_dispatch' && inputs.gpu && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, gpu]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Run CUDA tests and sampling pilot
+        run: |
+          uv venv --clear --python 3.12
+          export PATH="$PWD/.venv/bin:$PATH"
+          uv pip install -e ".[dev,postprocess]"
+          python -c 'import torch, triton; assert torch.cuda.is_available()'
+          loqi download
+          pytest -o addopts="" tests/test_fast_inference.py tests/test_gpu_inference.py -ra
+          python scripts/benchmark_inference.py --output outputs/benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpu-qualification
+          path: outputs/benchmark.json

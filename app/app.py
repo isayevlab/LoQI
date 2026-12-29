@@ -1,10 +1,11 @@
-"""Modernized LoQI Streamlit Web Application powered by ``loqi`` v1.1.0 FastDenseSampler."""
+"""Streamlit interface to the installed LoQI conformer generator."""
 
 from __future__ import annotations
 
 import math
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -13,6 +14,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 from rdkit import Chem
 
+from loqi import __version__
 from loqi.analysis import (
     check_mol_stereochemistry,
     check_mol_topology,
@@ -129,12 +131,20 @@ def build_sidebar_config() -> SidebarConfig:
         value=(registry_name in {"loqi", "loqi_flow"}),
         help="Recommended for legacy v1.0 checkpoints; disable for v1.1.0 full tetrahedral stereo.",
     )
+    with st.sidebar.expander("GPU Engine & Performance"):
+        fast = st.checkbox("Fast dense GPU engine", value=True)
+        precision = st.selectbox("Precision", ["auto", "bf16", "fp32"] if fast else ["auto"], disabled=not fast)
+        compile_model = fast and st.checkbox("torch.compile (peak throughput)", value=False)
+        use_cuda_graphs = fast and not compile_model and st.checkbox("CUDA Graphs (low-latency GPU)", value=False)
+        batch_atoms_raw = int(st.number_input("Batch atoms (0 = auto 3750)", min_value=0, max_value=50000, value=0))
+        batch_atoms = None if batch_atoms_raw == 0 else batch_atoms_raw
+
     if is_flow:
         solver = st.sidebar.selectbox(
             "ODE Solver",
-            ["euler", "heun"],
-            index=0,
-            help="Use 'heun' with 8 steps or 'euler' with 15 steps for fast macrocycle generation.",
+            ["euler", "heun"] if fast else ["euler"],
+            disabled=not fast,
+            help="Heun requires the fast dense sampler.",
         )
         n_steps = st.sidebar.slider("Sampling Steps", min_value=1, max_value=100, value=25)
     else:
@@ -186,14 +196,6 @@ def build_sidebar_config() -> SidebarConfig:
             )
         )
 
-    with st.sidebar.expander("GPU Engine & Performance"):
-        fast = st.checkbox("Fast dense GPU engine", value=True)
-        precision = st.selectbox("Precision", ["auto", "bf16", "fp32"], index=0)
-        use_cuda_graphs = st.checkbox("CUDA Graphs (low-latency GPU)", value=False)
-        compile_model = st.checkbox("torch.compile (peak throughput)", value=False)
-        batch_atoms_raw = int(st.number_input("Batch atoms (0 = auto 3750)", min_value=0, max_value=50000, value=0))
-        batch_atoms = None if batch_atoms_raw == 0 else batch_atoms_raw
-
     if st.sidebar.button("Clear Model Cache"):
         st.cache_resource.clear()
         st.sidebar.success("Model cache cleared.")
@@ -223,6 +225,19 @@ def render_generation_results(results: dict[str, Any]) -> None:
         st.warning("No conformers available to display.")
         return
 
+    first = mol_entries[0]["mol"]
+    solver = first.GetProp("loqi_solver") if first.HasProp("loqi_solver") else results["solver"]
+    engine = first.GetProp("loqi_engine") if first.HasProp("loqi_engine") else "unknown"
+    precision = first.GetProp("loqi_precision") if first.HasProp("loqi_precision") else "unknown"
+    device = first.GetProp("loqi_device") if first.HasProp("loqi_device") else results["device"]
+    steps = first.GetProp("loqi_steps") if first.HasProp("loqi_steps") else results["steps"]
+    config = f" · {Path(first.GetProp('loqi_config')).name}" if first.HasProp("loqi_config") else ""
+    st.caption(
+        f"Last run · {results['model_name']}{config} · solver {solver} · {steps} steps · "
+        f"{engine} ({precision}, {device}) · seed {results['seed']} · {results['n_generated']} generated"
+    )
+    if results["n_failed"]:
+        st.warning(f"{results['n_failed']} nonfinite samples were discarded.")
     if len(mol_entries) > 1:
         mol_labels = [f"{i + 1}. {e['name']} ({e['mol'].GetNumConformers()} confs)" for i, e in enumerate(mol_entries)]
         sel_idx = st.selectbox("Select Molecule", range(len(mol_entries)), format_func=lambda i: mol_labels[i])
@@ -246,15 +261,21 @@ def render_generation_results(results: dict[str, Any]) -> None:
     col1.metric("Conformers", str(n_confs))
     col2.metric("Gen Throughput", f"{results['throughput']:.1f} conf/s")
     topo_pct = 100.0 * sum(topo_ok) / max(len(topo_ok), 1)
-    col3.metric("Topology Preserved", f"{topo_pct:.1f}%")
+    col3.metric("Bond lengths", f"{topo_pct:.1f}%", help="Bonded distances within 40% of expected lengths.")
     if has_stereo:
         stereo_pct = 100.0 * sum(stereo_ok) / max(len(stereo_ok), 1)
-        col4.metric("Stereo Preserved", f"{stereo_pct:.1f}%")
+        col4.metric("Strict stereo", f"{stereo_pct:.1f}%")
     else:
-        col4.metric("Stereo Preserved", "N/A")
+        col4.metric("Strict stereo", "N/A")
 
     rstats: RelaxationStats | None = results.get("relax_stats")
     if rstats is not None:
+        st.caption(
+            f"AIMNet2 · {rstats.n_converged} converged · {rstats.n_capped} reached the step limit · "
+            f"{rstats.n_skipped} skipped · {rstats.n_failed} failed"
+        )
+        if rstats.n_skipped or rstats.n_failed:
+            st.warning("Skipped and failed structures retain their input coordinates without an AIMNet2 energy.")
         m1, m2, m3 = st.columns(3)
         m1.metric("Relax Time", f"{results['relax_time_s']:.2f} s")
         if math.isfinite(rstats.avg_energy_drop_kcal):
@@ -293,7 +314,7 @@ def render_generation_results(results: dict[str, Any]) -> None:
                     "Conf": i + 1,
                     "Energy (kcal/mol)": round(e_val, 3) if e_val is not None else None,
                     "ΔE (kcal/mol)": round(rel_val, 3) if rel_val is not None else None,
-                    "Topology": "✓" if topo_ok[i] else "✗",
+                    "Bond lengths": "✓" if topo_ok[i] else "✗",
                     "Stereo": ("✓" if stereo_ok[i] else "✗") if has_stereo else "—",
                 }
             )
@@ -335,7 +356,7 @@ def render_generation_results(results: dict[str, Any]) -> None:
 def main() -> None:
     st.set_page_config(page_title="LoQI Conformer Generator", page_icon="🧬", layout="wide")
     st.title("🧬 LoQI: Low-Energy QM Informed Conformer Generator")
-    st.markdown("Generate, relax, and inspect 3D molecular conformers with LoQI v1.1.0 & AIMNet2.")
+    st.markdown(f"Generate, relax, and inspect 3D molecular conformers with LoQI v{__version__} and AIMNet2.")
 
     sidebar_cfg = build_sidebar_config()
 
@@ -360,18 +381,22 @@ def main() -> None:
         if smiles_lines:
             render_2d_preview(smiles_lines[0])
 
-    if generate_button and smiles_lines:
+    if generate_button:
+        st.session_state.pop("generated_results", None)
+        if not smiles_lines:
+            st.error("Enter at least one SMILES.")
+            st.stop()
         valid_mols: list[Chem.Mol] = []
-        valid_smiles: list[str] = []
+        valid_smiles: list[tuple[str, str]] = []
         with legacy_stereo_perception():
             for smi in smiles_lines:
                 try:
-                    m, _ = prepare_molecule(smi, add_hs=True)
+                    m, reference = prepare_molecule(smi, add_hs=True)
                 except ValueError as exc:
                     st.error(f"Skipping {smi!r}: {exc}")
                     continue
                 valid_mols.append(m)
-                valid_smiles.append(smi)
+                valid_smiles.append((smi, reference))
 
         if not valid_mols:
             st.stop()
@@ -381,10 +406,7 @@ def main() -> None:
             loaded = get_loaded_model(sidebar_cfg.registry_name)
 
         t0 = time.perf_counter()
-        spin_msg = (
-            f"Sampling {len(valid_mols)} molecule(s) × {n_confs} conformers "
-            f"({sidebar_cfg.solver}, {sidebar_cfg.n_steps} steps)..."
-        )
+        spin_msg = f"Sampling {len(valid_mols)} molecule(s) × {n_confs} conformers ({sidebar_cfg.n_steps} steps)..."
         with st.spinner(spin_msg):
             mols = generate_conformers(
                 valid_mols,
@@ -402,6 +424,8 @@ def main() -> None:
                 solver=sidebar_cfg.solver,
             )
         gen_time = time.perf_counter() - t0
+        n_generated = sum(m.GetNumConformers() for m in mols)
+        n_failed = sum(m.GetIntProp("loqi_failed") for m in mols if m.HasProp("loqi_failed"))
 
         energies_per_mol: list[list[float]] | None = None
         relax_stats: RelaxationStats | None = None
@@ -418,11 +442,6 @@ def main() -> None:
                     return_stats=True,
                 )
             relax_time = time.perf_counter() - t_rel
-            if relax_stats.n_skipped > 0:
-                st.warning(
-                    f"AIMNet2 skipped {relax_stats.n_skipped} conformer(s) (e.g., disconnected fragments); "
-                    "kept unrelaxed."
-                )
 
         if is_irmsd_enabled(sidebar_cfg.postprocess_mode):
             with st.spinner("Running energy-ordered iRMSD deduplication..."):
@@ -452,18 +471,16 @@ def main() -> None:
             energies_per_mol = sorted_e
 
         mol_entries = []
-        total_confs = 0
-        with st.spinner("Checking 3D topology and index-aware stereochemistry..."):
-            for idx, (m, ref, smi) in enumerate(zip(mols, ref_mols, valid_smiles, strict=True)):
+        with st.spinner("Checking bonded distances and stereochemistry..."):
+            for idx, (m, ref, (smi, reference)) in enumerate(zip(mols, ref_mols, valid_smiles, strict=True)):
                 topo_ok = check_mol_topology(m)
                 has_stereo, stereo_ok, _ = check_mol_stereochemistry(m, ref, allow_enantiomer_inversion=False)
                 me = energies_per_mol[idx] if energies_per_mol is not None else None
                 estats = compute_energy_stats(me, topology_ok=topo_ok, stereo_ok=stereo_ok)
-                total_confs += m.GetNumConformers()
                 mol_entries.append(
                     {
                         "name": smi,
-                        "smiles": smi,
+                        "smiles": reference,
                         "mol": m,
                         "energies": me,
                         "energy_stats": estats,
@@ -475,11 +492,17 @@ def main() -> None:
 
         st.session_state.generated_results = {
             "model_name": loaded.name,
+            "device": str(loaded.device),
             "molecules": mol_entries,
             "gen_time_s": gen_time,
             "relax_time_s": relax_time,
             "relax_stats": relax_stats,
-            "throughput": total_confs / max(gen_time, 1e-6),
+            "solver": sidebar_cfg.solver if sidebar_cfg.registry_name != "loqi" else "diffusion",
+            "steps": sidebar_cfg.n_steps,
+            "seed": sidebar_cfg.seed,
+            "n_generated": n_generated,
+            "n_failed": n_failed,
+            "throughput": n_generated / max(gen_time, 1e-6),
         }
 
     if "generated_results" in st.session_state:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -13,6 +15,7 @@ from torch_geometric.data import Batch
 from loqi import featurize
 from loqi.fast_inference import (
     FastDenseSampler,
+    can_use_fast_dense_engine,
     data_to_dense_graph,
     pack_dense_batches,
 )
@@ -23,7 +26,7 @@ from megalodon.metrics.molecule_metrics_aimnet2 import prepare_for_aimnet_chunke
 from megalodon.models.module import Graph3DInterpolantModel
 
 
-def _make_tiny_megav3conf():
+def _make_tiny_megav3conf(*, scale_dist_features=4, prune_edges=False):
     torch.manual_seed(0)
     return MegaFNV3Conf(
         num_layers=2,
@@ -34,9 +37,9 @@ def _make_tiny_megav3conf():
         edge_classes=9,
         num_heads=4,
         n_vector_features=16,
-        scale_dist_features=4,
+        scale_dist_features=scale_dist_features,
         dist_size=4,
-        prune_edges=False,
+        prune_edges=prune_edges,
     ).eval()
 
 
@@ -44,6 +47,44 @@ def _prepare_heterogeneous_data(smiles_list: list[str]):
     with featurize.legacy_stereo_perception():
         mols = [featurize.prepare_molecule(smi, add_hs=True)[0] for smi in smiles_list]
         return featurize.mols_to_data_list(mols, 1, use_3d_input=False, use_stereo_bonds=True)
+
+
+@pytest.mark.parametrize("scale,prune", [(4, False), (1, False), (2, False), (4, True)])
+def test_dense_eligibility_respects_distance_features_and_pruning(scale, prune):
+    dyn = _make_tiny_megav3conf(scale_dist_features=scale, prune_edges=prune)
+    model = SimpleNamespace(dynamics=dyn, interpolants={"x": object()})
+    assert can_use_fast_dense_engine(model) == (scale == 4 and not prune)
+    if scale != 4 or prune:
+        with pytest.raises(ValueError, match="dense"):
+            FastDenseSampler(model)
+
+
+def test_bf16_preserves_normalization_weights_before_rounding():
+    model = _make_tiny_megav3conf()
+    with torch.no_grad():
+        model.dit_layers[0].ffn_norm.weight.fill_(1.00025)
+        model.dit_layers[0].ffn_norm.bias.fill_(-0.500025)
+        model.egnn_layers[0].x_norm.weight.fill_(1.00075)
+    fast = FastDenseMegaFNV3Conf(model, compute_dtype=torch.bfloat16)
+    w, b, _ = fast._ln_params[0]["ffn_norm"]
+    xw, _, _ = fast._ln_params[0]["x_norm"]
+    assert torch.equal(w, model.dit_layers[0].ffn_norm.weight)
+    assert torch.equal(b, model.dit_layers[0].ffn_norm.bias)
+    assert torch.equal(xw, model.egnn_layers[0].x_norm.weight)
+    assert all(t.dtype == torch.float32 for t in (w, b, xw))
+    assert fast.orig.coord_pred.weight.dtype == torch.bfloat16
+    assert model.coord_pred.weight.dtype == torch.float32
+
+
+@pytest.mark.parametrize("bucketed,budget", [(False, 80), (True, 255)])
+def test_dense_size_guard_before_quadratic_allocation(monkeypatch, bucketed, budget):
+    data = _prepare_heterogeneous_data(["CCO"])[0]  # 9 atoms, padded to 16 in graph mode
+    graph = data_to_dense_graph(data, mol_idx=0)
+    with pytest.raises(ValueError, match="edge budget"):
+        pack_dense_batches([graph], 1, edge_budget=budget, use_buckets=bucketed)
+    monkeypatch.setattr(torch, "zeros", lambda *a, **kw: pytest.fail("allocated edge matrix"))
+    with pytest.raises(ValueError, match="edge budget"):
+        data_to_dense_graph(data, mol_idx=0, edge_budget=budget, use_buckets=bucketed)
 
 
 def test_fast_dense_matches_legacy_megav3conf_heterogeneous_batch_fp32():
@@ -125,7 +166,7 @@ def test_pack_dense_batches_heterogeneous_variable_n_confs_and_budget():
     counts = {i: 0 for i in range(len(smiles))}
     for b in batches:
         B, N_pad = b.h_idx.shape
-        assert B == 1 or B * N_pad * N_pad <= 1500
+        assert B * N_pad * N_pad <= 1500
         for m_idx, n_atoms in zip(b.mol_indices, b.atom_counts, strict=True):
             assert n_atoms == graphs[m_idx].n_atoms
             counts[m_idx] += 1
@@ -321,8 +362,7 @@ def test_relax_conformers_cpu_smoke():
     assert len(energies) == 1 and len(energies[0]) == 1 and np.isfinite(energies[0][0])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for shared graph pool LRU test")
-def test_cuda_graph_shared_pool_and_lru_eviction():
+def _tiny_flow_model(device):
     from loqi.api import load_config
 
     cfg = load_config("loqi_flow.yaml")
@@ -332,7 +372,7 @@ def test_cuda_graph_shared_pool_and_lru_eviction():
     cfg.dynamics.model_args.n_vector_features = 16
     cfg.dynamics.model_args.dist_size = 4
     cfg.dynamics.model_args.num_heads = 4
-    model = Graph3DInterpolantModel(
+    return Graph3DInterpolantModel(
         loss_params=cfg.loss,
         optimizer_params=cfg.optimizer,
         lr_scheduler_params=cfg.lr_scheduler,
@@ -340,15 +380,55 @@ def test_cuda_graph_shared_pool_and_lru_eviction():
         interpolant_params=cfg.interpolant,
         sampling_params=cfg.sample,
         batch_preprocessor=BatchPreProcessor(False, 1.0),
-    ).cuda().eval()
+    ).to(device).eval()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph replay")
+def test_cuda_graph_shared_pool_and_lru_eviction():
+    model = _tiny_flow_model("cuda")
 
     sampler = FastDenseSampler(model, precision="bf16", use_cuda_graphs=True, max_cuda_graphs=2)
     assert sampler._graph_pool is not None
-    # Trigger 3 distinct (B, N_pad) shapes and verify LRU cap keeps <= 2 cached
-    for smi in ["[H][H]", "CC(=O)Oc1ccccc1C(=O)O", "COc1ccc2[nH]c(S(=O)Cc3ncc(C)c(OC)c3C)nc2c1"]:
-        d = _prepare_heterogeneous_data([smi])[0]
-        g = data_to_dense_graph(d, mol_idx=0)
-        _ = sampler.sample_graphs([g], n_confs=1, timesteps=2)
-    assert len(sampler._cuda_graphs) <= 2
+    data = _prepare_heterogeneous_data(["CCO", "CC(=O)Oc1ccccc1C(=O)O", "COc1ccc2[nH]c(S(=O)Cc3ncc(C)c(OC)c3C)nc2c1"])
+    graphs = [data_to_dense_graph(d, mol_idx=i) for i, d in enumerate(data)]
+    for _ in range(4):
+        sampler.sample_graphs(graphs, n_confs=1, timesteps=2)
+    assert len(sampler._cuda_graphs) == 2
+    assert sampler.graph_stats.captures == 2
+    assert sampler.graph_stats.evictions == 0
+    assert sampler.graph_stats.hits == 4
+    assert sampler.graph_stats.fallbacks == 6
+    assert sampler.graph_stats.misses == 8
+    assert sampler.graph_stats.capture_seconds > 0
+    for _ in range(5):
+        sampler.sample_graphs(graphs[-1:], n_confs=1, timesteps=2)
+    assert sampler.graph_stats.evictions == 1
+    assert (1, 48) in sampler._cuda_graphs
     sampler.clear_cuda_graphs()
     assert len(sampler._cuda_graphs) == 0
+    sampler.sample_graphs(graphs[-1:], n_confs=1, timesteps=2)
+    assert len(sampler._cuda_graphs) == 0
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_replay_refreshes_static_inputs_after_molecule_change(index):
+    if torch.cuda.device_count() <= index:
+        pytest.skip("Requested CUDA device unavailable")
+    original = torch.cuda.current_device()
+    device = torch.device("cuda", index)
+    model = _tiny_flow_model(device)
+    sampler = FastDenseSampler(model, use_cuda_graphs=True)
+    eager = FastDenseSampler(model)
+    # Distinct molecules, masks and atom counts share one (B, N_pad) key.
+    for i, smi in enumerate(("CCO", "CCO", "C[C@H](O)F", "CCC", "CCO")):
+        g = data_to_dense_graph(_prepare_heterogeneous_data([smi])[0], mol_idx=0)
+        batch = pack_dense_batches([g], 2, use_buckets=True)[0]
+        torch.manual_seed(42)
+        reference = eager.sample_batch(batch, timesteps=3, solver="heun")
+        torch.manual_seed(42)
+        with torch.inference_mode(i == 1):  # Capture under inference mode and reuse outside it.
+            result = sampler.sample_batch(batch, timesteps=3, solver="heun")
+        np.testing.assert_allclose(result, reference, atol=1e-5, rtol=0)
+        assert torch.cuda.current_device() == original
+    assert sampler.graph_stats.captures == 1
+    assert sampler.graph_stats.hits == 3

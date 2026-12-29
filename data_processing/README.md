@@ -93,6 +93,13 @@ ID. Give all conformers of one molecule the same title and different molecules
 distinct titles. Blank titles become `sdf_<record index>`. The splitter groups
 by ID, so it cannot detect the same structure under unrelated names.
 
+Before comparing models, check that no parent molecule appears in multiple
+splits. Compare canonical structures as well as titles. Preserve the split
+files and their order. The [validation callback](../scripts/README.md#validation-and-checkpoint-selection)
+uses the first records in the processed split, so changing their order can
+change the checkpoint comparison. Multiple conformers of one parent still
+count as separate records.
+
 ```bash
 python data_processing/process_sdf.py \
   --sdf_path molecules.sdf --save_data_folder outputs/sdf_smoke --test_mode

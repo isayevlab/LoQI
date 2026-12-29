@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -16,7 +15,7 @@ from torch_geometric.loader import DataLoader
 from megalodon.data.adaptive_dataloader import AdaptiveBatchSampler
 from megalodon.data.chemistry import FULL_ATOM_ENCODER as full_atom_encoder
 from megalodon.data.stereo import add_stereo_bonds
-from megalodon.inference.runtime import inference_lock
+from megalodon.inference.runtime import legacy_stereo_perception
 from megalodon.inference.validation import (
     SUPPORTED_ELEMENTS,
     _check_mol_compatibility,
@@ -43,21 +42,6 @@ __all__ = [
 ]
 
 
-@contextmanager
-def legacy_stereo_perception(enabled: bool = True) -> Iterator[None]:
-    """Use the RDKit stereo perception expected by the checkpoints.
-
-    Restore the previous setting when the context exits.
-    """
-    with inference_lock:
-        previous = Chem.GetUseLegacyStereoPerception()
-        Chem.SetUseLegacyStereoPerception(enabled)
-        try:
-            yield
-        finally:
-            Chem.SetUseLegacyStereoPerception(previous)
-
-
 def mol_to_data(
     mol: Chem.Mol, smiles: str, *, use_3d_input: bool = False, use_stereo_bonds: bool = True, c_chirality: bool = False
 ) -> Data:
@@ -77,7 +61,7 @@ def mol_to_data(
     if use_3d_input and mol.GetNumConformers() > 0:
         pos = torch.tensor(mol.GetConformer().GetPositions()).float()
     else:
-        pos = torch.zeros((mol.GetNumAtoms(), 3)).float()
+        pos = torch.zeros((mol.GetNumAtoms(), 3), dtype=torch.float32)
 
     atom_types = torch.tensor([full_atom_encoder[atom.GetSymbol()] for atom in mol.GetAtoms()], dtype=torch.uint8)
     all_charges = torch.tensor([atom.GetFormalCharge() for atom in mol.GetAtoms()], dtype=torch.int8)
@@ -150,25 +134,11 @@ def mols_to_data_list(
 
 def _parse_supported_smiles(smiles: str, add_hs: bool):
     """Validate SMILES while allowing disconnected molecules with a warning."""
-    mol, canonical, err = validate_smiles(smiles, add_hs=add_hs)
-    if err is None:
-        return mol, canonical, None, None
-    if "Disconnected fragments are not supported" not in str(err):
-        return None, None, err, None
-
-    mol_raw = Chem.MolFromSmiles(str(smiles).strip())
-    if mol_raw is None:
-        return None, None, f"RDKit failed to parse SMILES: {smiles!r}.", None
-    canonical = Chem.MolToSmiles(mol_raw, canonical=True, isomericSmiles=True)
-    mol_roundtrip = Chem.MolFromSmiles(canonical)
-    if mol_roundtrip is None:
-        return None, None, f"Revalidation failed after canonicalization: {canonical!r}.", None
-    mol_checked = Chem.AddHs(mol_roundtrip) if add_hs else mol_roundtrip
-    compatibility_error = _check_mol_compatibility(mol_checked)
-    if compatibility_error is not None:
-        return None, None, compatibility_error, None
-    warning = "Disconnected fragments detected. Proceeding in permissive mode (experimental for dimers/multimers)."
-    return mol_checked, canonical, None, warning
+    mol, canonical, err = validate_smiles(smiles, add_hs=add_hs, allow_fragments=True)
+    warning = None
+    if mol is not None and len(Chem.GetMolFrags(mol)) > 1:
+        warning = "Disconnected fragments detected. Proceeding in permissive mode (experimental for dimers/multimers)."
+    return mol, canonical, err, warning
 
 
 def prepare_rdkit_molecule(mol: Chem.Mol, *, add_hs: bool = True) -> Chem.Mol:
@@ -177,6 +147,9 @@ def prepare_rdkit_molecule(mol: Chem.Mol, *, add_hs: bool = True) -> Chem.Mol:
         raise ValueError("Empty RDKit molecule.")
     copy = Chem.Mol(mol)
     Chem.SanitizeMol(copy)
+    # Some RDKit molecules store alkene stereo only on the double bond.
+    # Recover directions before clean stereo assignment rebuilds E/Z.
+    Chem.SetDoubleBondNeighborDirections(copy)
     if add_hs:
         copy = Chem.AddHs(copy, addCoords=bool(copy.GetNumConformers()))
     error = _check_mol_compatibility(copy)
@@ -285,7 +258,6 @@ def conformers_to_mol(mol: Chem.Mol, coords_list: Sequence[np.ndarray]) -> Chem.
             raise ValueError(f"Expected coordinates of shape {(n_atoms, 3)}, got {coords.shape}.")
         conf = Chem.Conformer(n_atoms)
         conf.SetId(conf_id)
-        for i in range(n_atoms):
-            conf.SetAtomPosition(i, coords[i].tolist())
+        conf.SetPositions(np.ascontiguousarray(coords))
         out.AddConformer(conf, assignId=False)
     return out
