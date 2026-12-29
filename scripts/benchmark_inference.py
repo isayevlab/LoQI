@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import cProfile
 import gc
+import hashlib
 import itertools
 import json
 import platform
@@ -21,6 +22,7 @@ import time
 from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -50,6 +52,7 @@ ENGINES = {
     "fp32-compile": {"precision": "fp32", "compile_model": True},
     "graphs": {"precision": "bf16", "use_cuda_graphs": True},
     "compile": {"precision": "bf16", "compile_model": True},
+    "throughput": {"precision": "bf16", "throughput": True},
 }
 PILOT = ["fp32-triton", "bf16-triton", "graphs"]
 STRESS = ["CCO", SMALL[1], "COc1ccc2[nH]c(S(=O)Cc3ncc(C)c(OC)c3C)nc2c1"]
@@ -58,6 +61,21 @@ OVERFLOW = ["C" * n for n in (3, 6, 9, 12, 15, 17, 20, 23, 25)]
 
 
 def cases(args):
+    if args.throughput_panel:
+        # Same precision, public sampling API, solver and step count on each backend.
+        # Include both launch-limited batches and a nearly full pair budget.
+        diverse = ["CCO", "CCCCO", "N[C@H](C)C(=O)O", "CC/C=C/CC", "F/C=C\\c1ccccc1",
+                   SMALL[1], "C1CCCCCCCCCCC1", MEDIUM[0]]
+        for name, smiles, counts in [
+            ("small", SMALL, [4] * 4),
+            ("medium", MEDIUM, [4] * 4),
+            ("mixed", MIXED, [1, 2, 1]),
+            ("diverse", diverse, [1] * len(diverse)),
+            ("library", SMALL + MEDIUM + MIXED, [4] * 11),
+            ("large-ensemble", SMALL, [64] * 4),
+        ]:
+            yield name, smiles, counts, 25, "euler", args.max_cuda_graphs, args.engines
+        return
     if not args.matrix:
         yield "small", SMALL, [4] * 4, 8, "euler", 8, ["pyg", "fp32-pt", "bf16-pt", *PILOT]
         yield "medium", MEDIUM, [4] * 4, 8, "euler", 8, ["bf16-pt", *PILOT]
@@ -128,7 +146,18 @@ def measure(model, device, smiles, counts, steps, solver, cap, engine, args):
             smiles, counts, model=model, seed=args.seed, steps=steps, solver=solver, **options
         )
 
-    _, first_ms = timed(sample, device)
+    shapes = []
+    if sampler is not None:
+        sample_batch = sampler.sample_batch
+
+        def observe(batch, *a, **kw):
+            shapes.append([batch.batch_size, batch.pad_size])
+            return sample_batch(batch, *a, **kw)
+
+        with patch.object(sampler, "sample_batch", observe):
+            _, first_ms = timed(sample, device)
+    else:
+        _, first_ms = timed(sample, device)
     _, warmup_ms = timed(sample, device)
     first_peak = memory(device)
     torch.cuda.reset_peak_memory_stats(device)
@@ -140,6 +169,7 @@ def measure(model, device, smiles, counts, steps, solver, cap, engine, args):
             raise RuntimeError(f"{engine} returned incomplete conformer counts")
     stats = {
         "engine": engine,
+        "batch_shapes": shapes,
         "sampler_setup_ms": setup_ms,
         "first_ms": first_ms,
         "warmup_ms": warmup_ms,
@@ -163,6 +193,7 @@ def measure(model, device, smiles, counts, steps, solver, cap, engine, args):
         positions.extend(conf.GetPositions() for conf in mol.GetConformers())
     if not all(np.isfinite(p).all() for p in positions):
         raise RuntimeError(f"Nonfinite coordinates in {engine}")
+    stats["coordinates_sha256"] = hashlib.sha256(np.vstack(positions).astype("<f8").tobytes()).hexdigest()
     stats.update(
         bonded_pass=sum(sum(loqi.check_mol_topology(m)) for m in out),
         stereo_pass=sum(stereo),
@@ -206,7 +237,9 @@ def main():
     parser.add_argument("--relax-steps", type=int, default=0, help="Optional AIMNet2 step cap, 0 skips relaxation")
     parser.add_argument("--profile", action="store_true", help="Include a separate host-side profile")
     group = parser.add_argument_group("custom matrix (with --matrix)")
-    group.add_argument("--matrix", action="store_true", help="Replace the fixed release panel with a Cartesian product")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--matrix", action="store_true", help="Replace the fixed release panel with a Cartesian product")
+    modes.add_argument("--throughput-panel", action="store_true", help="Compare six fixed 25-step GPU workloads")
     group.add_argument("--panels", nargs="+", choices=PANELS, default=list(PANELS))
     group.add_argument(
         "--layouts", nargs="+", choices=["uniform", "heterogeneous"], default=["uniform", "heterogeneous"]
@@ -214,9 +247,18 @@ def main():
     group.add_argument("--counts", type=int, nargs="+", default=[1, 4, 16, 64])
     group.add_argument("--steps", type=int, nargs="+", default=[8, 15, 25])
     group.add_argument("--solvers", nargs="+", choices=["euler", "heun"], default=["euler", "heun"])
-    group.add_argument("--engines", nargs="+", choices=ENGINES, default=list(ENGINES))
-    group.add_argument("--max-cuda-graphs", type=int, default=DEFAULT_MAX_CUDA_GRAPHS)
+    panels = parser.add_argument_group("engine options (with --matrix or --throughput-panel)")
+    panels.add_argument("--engines", nargs="+", choices=ENGINES)
+    panels.add_argument("--max-cuda-graphs", type=int, default=DEFAULT_MAX_CUDA_GRAPHS)
     args = parser.parse_args()
+    if args.engines is not None and not (args.matrix or args.throughput_panel):
+        parser.error("--engines requires --matrix or --throughput-panel")
+    if args.engines is None:
+        args.engines = (
+            ["bf16-triton", "graphs", "throughput"]
+            if args.throughput_panel
+            else [name for name in ENGINES if name != "throughput"]
+        )
     if min(args.repeats, args.max_cuda_graphs, *args.steps, *args.counts) < 1 or args.relax_steps < 0:
         parser.error("Expected positive sampling parameters and a nonnegative relaxation limit")
     if args.matrix and set(args.solvers) == {"heun"} and set(args.engines) == {"pyg"}:
@@ -257,11 +299,11 @@ def main():
             outputs[engine] = coords
             print(name, counts, steps, solver, engine, f"{stats['conf_per_s']:.2f} conf/s", flush=True)
         # Only the release panels include matched padding for graph/eager comparisons.
-        if not args.matrix and name in ("small", "medium", "mixed"):
+        if not args.matrix and not args.throughput_panel and name in ("small", "medium", "mixed"):
             case["bf16_vs_fp32"] = compare(outputs["fp32-triton"], outputs["bf16-triton"])
             case["graph_vs_eager"] = compare(outputs["bf16-triton"], outputs["graphs"])
         args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
-    if not args.matrix:
+    if not args.matrix and not args.throughput_panel:
         panels = report["cases"][:3]
         for key in ("bonded_pass", "stereo_pass"):
             loss = sum(c["results"]["fp32-triton"][key] - c["results"]["bf16-triton"][key] for c in panels)

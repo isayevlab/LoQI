@@ -210,6 +210,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable pooled CUDA Graph capture (low-latency GPU speedup without Inductor compile wait).",
     )
     perf_grp.add_argument(
+        "--throughput",
+        action="store_true",
+        help="Combine small GPU batches and capture CUDA graphs on first use. Can change seeded samples.",
+    )
+    perf_grp.add_argument(
         "--max-cuda-graphs",
         type=int,
         default=DEFAULT_MAX_CUDA_GRAPHS,
@@ -220,7 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="use_triton",
         action="store_false",
         default=True,
-        help="Disable fused Triton XEGNNK kernels and use pure PyTorch dense ops.",
+        help="Disable fused Triton kernels and use PyTorch dense operations.",
     )
     perf_grp.add_argument(
         "--no-fast",
@@ -564,6 +569,9 @@ def _split_outputs(directory: Path, fmt: str, names: list[str]) -> list[Path]:
 
 def _preflight_sample(args: argparse.Namespace) -> int | None:
     """Validate CLI arguments and optional dependencies before heavy model downloads/compute."""
+    if args.throughput and (args.compile_model or not args.fast):
+        _print_err("error: --throughput cannot be combined with --compile or --no-fast.")
+        return 2
     if args.n_confs < 1:
         _print_err(f"error: --n-confs must be at least 1 (got {args.n_confs})")
         return 2
@@ -790,9 +798,10 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
         compile_model=args.compile_model,
         compile_mode=args.compile_mode,
         compile_dynamic=args.compile_dynamic,
-        use_cuda_graphs=args.cuda_graphs,
+        use_cuda_graphs=args.cuda_graphs or args.throughput,
         max_cuda_graphs=args.max_cuda_graphs,
         use_triton=args.use_triton,
+        throughput=args.throughput,
     )
     model_name = loaded.name
     load_time = time.perf_counter() - t0
@@ -838,6 +847,7 @@ def _sample_to_sdf(args: argparse.Namespace) -> int:
     settings["steps"] = int(mols[0].GetProp("loqi_steps")) if mols[0].HasProp("loqi_steps") else args.steps
     settings["seed"] = None if args.random_seed else args.seed
     settings["deterministic"] = args.deterministic
+    settings["throughput"] = mols[0].GetBoolProp("loqi_throughput") if mols[0].HasProp("loqi_throughput") else False
     n_failed = sum(mol.GetIntProp("loqi_failed") if mol.HasProp("loqi_failed") else 0 for mol in mols)
 
     # Free LoQI GPU VRAM before running AIMNet2 relaxation.

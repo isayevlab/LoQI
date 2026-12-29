@@ -194,6 +194,10 @@ def test_sample_with_only_invalid_smiles_exits_1(tmp_path, capsys):
 
 def test_sample_preflight_validation(tmp_path, capsys):
     out = str(tmp_path / "out.sdf")
+    for flag in ("--compile", "--no-fast"):
+        assert main(["sample", "--smiles", "CCO", "--throughput", flag, "--output", out]) == 2
+        assert "--throughput" in capsys.readouterr().err
+
     assert main(["sample", "--smiles", "CCO", "--n-confs", "0", "--output", out]) == 2
     assert "--n-confs" in capsys.readouterr().err
 
@@ -250,6 +254,7 @@ def test_sample_mocked_full_pipeline_energy_ordered_irmsd_and_formats(monkeypatc
             pass
 
     def fake_load_model(*args, **kwargs):
+        assert kwargs["throughput"] and kwargs["use_cuda_graphs"]
         return FakeLoaded()
 
     def fake_generate(mols, n_confs, **kwargs):
@@ -297,6 +302,7 @@ def test_sample_mocked_full_pipeline_energy_ordered_irmsd_and_formats(monkeypatc
             str(out_sdf),
             "--n-confs",
             "3",
+            "--throughput",
             "--relax",
             "--irmsd",
             "--stereo-check",
@@ -325,6 +331,7 @@ def test_sample_mocked_full_pipeline_energy_ordered_irmsd_and_formats(monkeypatc
     assert written[2].HasProp("loqi_stereo_ok")
 
     summary = json.loads(summary_json.read_text())
+    assert summary["settings"]["throughput"] is False  # CPU backend
     assert summary["n_molecules"] == 2
     assert summary["n_confs_written"] == 4
     assert summary["molecules"][0]["min_energy_kcal_mol"] == -100.0

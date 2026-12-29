@@ -97,11 +97,12 @@ class LoadedModel:
     compile_model: bool = False
     compile_mode: str = "default"
     compile_dynamic: bool = True
-    use_cuda_graphs: bool = False
+    use_cuda_graphs: bool | None = None
     max_cuda_graphs: int = DEFAULT_MAX_CUDA_GRAPHS
     use_triton: bool = True
     config_path: Path | None = None
-    _fast_samplers: OrderedDict[tuple[str, bool, str, bool, bool, int, bool], FastDenseSampler] = field(
+    throughput: bool = False
+    _fast_samplers: OrderedDict[tuple[str, bool, str, bool, bool, int, bool, bool], FastDenseSampler] = field(
         default_factory=OrderedDict, repr=False
     )
 
@@ -146,6 +147,7 @@ class LoadedModel:
         use_cuda_graphs: bool | None = None,
         max_cuda_graphs: int | None = None,
         use_triton: bool | None = None,
+        throughput: bool | None = None,
     ) -> FastDenseSampler | None:
         """Lazily build and cache a FastDenseSampler if the backbone is MegaFNV3Conf."""
         if not can_use_fast_dense_engine(self.model):
@@ -154,18 +156,22 @@ class LoadedModel:
         comp = self.compile_model if compile_model is None else bool(compile_model)
         cmode = self.compile_mode if compile_mode is None else str(compile_mode)
         cdyn = self.compile_dynamic if compile_dynamic is None else bool(compile_dynamic)
-        graphs = self.use_cuda_graphs if use_cuda_graphs is None else bool(use_cuda_graphs)
+        compact = self.throughput if throughput is None else bool(throughput)
+        graph_setting = self.use_cuda_graphs if use_cuda_graphs is None else use_cuda_graphs
+        graphs = compact if graph_setting is None else bool(graph_setting)
         mgraphs = self.max_cuda_graphs if max_cuda_graphs is None else max(1, int(max_cuda_graphs))
         triton = self.use_triton if use_triton is None else bool(use_triton)
         if self.device.type != "cuda":
-            comp = graphs = triton = False
+            comp = graphs = triton = compact = False
+        if comp and compact:
+            raise ValueError("throughput=True is incompatible with compile_model=True.")
         if not comp:
             cmode, cdyn = "default", True
         elif graphs:
             warnings.warn("torch.compile disables CUDA Graphs.", stacklevel=2)
         if not graphs or comp:
             graphs, mgraphs = False, DEFAULT_MAX_CUDA_GRAPHS
-        key = (str(prec).lower(), comp, cmode, cdyn, graphs, mgraphs, triton)
+        key = (str(prec).lower(), comp, cmode, cdyn, graphs, mgraphs, triton, compact)
         with inference_lock:
             if key in self._fast_samplers:
                 self._fast_samplers.move_to_end(key)
@@ -182,6 +188,7 @@ class LoadedModel:
                 use_cuda_graphs=graphs,
                 max_cuda_graphs=mgraphs,
                 use_triton=triton,
+                throughput=compact,
                 scale_coords=scale_coords,
             )
             self._fast_samplers[key] = sampler
@@ -200,16 +207,21 @@ def load_model(
     compile_model: bool = False,
     compile_mode: str = "default",
     compile_dynamic: bool = True,
-    use_cuda_graphs: bool = False,
+    use_cuda_graphs: bool | None = None,
     max_cuda_graphs: int = DEFAULT_MAX_CUDA_GRAPHS,
     use_triton: bool = True,
+    throughput: bool = False,
 ) -> LoadedModel:
     """Load a registered model or a local checkpoint for inference.
 
     Registered checkpoints are downloaded and verified on first use. ``config`` may
     be a bundled name or a YAML path; it is required for unregistered checkpoint names.
+    ``throughput=True`` defaults to compact CUDA batches and first-use graph capture.
+    Explicit ``use_cuda_graphs=False`` disables capture even in throughput mode.
     """
     _positive_int(max_cuda_graphs, "max_cuda_graphs")
+    if throughput and (not fast or compile_model):
+        raise ValueError("throughput=True requires fast=True and compile_model=False.")
     name = str(name_or_path)
     ckpt = checkpoint_path(name, cache_dir=cache_dir, progress=progress)
     if config is None:
@@ -256,6 +268,7 @@ def load_model(
         use_cuda_graphs=use_cuda_graphs,
         max_cuda_graphs=max_cuda_graphs,
         use_triton=use_triton,
+        throughput=throughput,
     )
 
 
@@ -385,6 +398,7 @@ def generate_conformers(
     use_cuda_graphs: bool | None = None,
     max_cuda_graphs: int | None = None,
     use_triton: bool | None = None,
+    throughput: bool | None = None,
     solver: str = "euler",
     on_batch: Callable[[int, int, int], None] | None = None,
 ) -> list[Chem.Mol]:
@@ -410,7 +424,9 @@ def generate_conformers(
 
     ``fast=True`` (default) uses the dense padded-bucket GPU engine (with BF16 GEMMs
     and fused Triton XEGNNK on Ampere+ GPUs, falling back automatically to FP32/PyTorch
-    on CPU). Set ``compile_model=True`` or ``use_cuda_graphs=True`` for peak throughput.
+    on CPU). On CUDA, ``throughput=True`` combines small batches and captures
+    the denoiser on first use. Changed batch shapes can change seeded samples.
+    Pass ``use_cuda_graphs=False`` to use the same packing without capture.
     """
     if solver not in {"euler", "heun"}:
         raise ValueError(f"Unsupported solver {solver!r}; expected 'euler' or 'heun'.")
@@ -431,6 +447,10 @@ def generate_conformers(
             raise ValueError("n_conformers sequence length must match the number of input SMILES.")
 
     fast_requested = fast if fast is not None else getattr(model, "fast", True)
+    throughput_requested = getattr(model, "throughput", False) if throughput is None else throughput
+    compile_requested = getattr(model, "compile_model", False) if compile_model is None else compile_model
+    if throughput_requested and (not fast_requested or compile_requested):
+        raise ValueError("throughput=True requires fast=True and compile_model=False.")
     with featurize.legacy_stereo_perception():
         mols: list[Chem.Mol] = []
         for item in items:
@@ -459,6 +479,7 @@ def generate_conformers(
             use_cuda_graphs=use_cuda_graphs,
             max_cuda_graphs=max_cuda_graphs,
             use_triton=use_triton,
+            throughput=throughput,
         )
         if fast_requested
         else None
@@ -486,7 +507,7 @@ def generate_conformers(
         # Only the dense engine pads graphs. Validate the actual bucket width
         # before constructing quadratic adjacency matrices for this request.
         edge_budget = int(batch_atoms) * TARGET_MOLECULE_SIZE if batch_atoms is not None else DEFAULT_EDGE_BUDGET
-        use_buckets = fast_sampler.compile_model or fast_sampler.use_cuda_graphs
+        use_buckets = (fast_sampler.compile_model or fast_sampler.use_cuda_graphs) and not fast_sampler.throughput
         for mol in mols:
             validate_dense_size(mol.GetNumAtoms(), edge_budget=edge_budget, use_buckets=use_buckets)
         with featurize.legacy_stereo_perception():
@@ -572,6 +593,7 @@ def generate_conformers(
         out.SetIntProp("loqi_failed", failed)
         out.SetProp("loqi_generator", "loqi")
         out.SetProp("loqi_engine", engine)
+        out.SetBoolProp("loqi_throughput", bool(fast_sampler and fast_sampler.throughput))
         out.SetProp("loqi_precision", "bf16" if dtype == torch.bfloat16 else "fp32")
         out.SetProp("loqi_solver", solver if loaded.is_flow_model else "diffusion")
         out.SetIntProp("loqi_steps", effective_steps)

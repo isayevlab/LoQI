@@ -76,6 +76,15 @@ def test_bf16_preserves_normalization_weights_before_rounding():
     assert model.coord_pred.weight.dtype == torch.float32
 
 
+def test_triton_offset_limits_without_allocating_large_batches():
+    model = MegaFNV3Conf(num_layers=1, invariant_node_feat_dim=256, invariant_edge_feat_dim=64, n_vector_features=64)
+    fast = FastDenseMegaFNV3Conf(model)
+    assert fast._fits_triton_grid(511, 128)
+    assert not fast._fits_triton_grid(513, 128)  # [513, 128, 128, 256] overflows int32
+    assert not fast._fits_triton_grid(2**20, 1)  # 2,048-wide SwiGLU projection
+    assert not fast._fits_triton_grid(1, 65536)
+
+
 @pytest.mark.parametrize("bucketed,budget", [(False, 80), (True, 255)])
 def test_dense_size_guard_before_quadratic_allocation(monkeypatch, bucketed, budget):
     data = _prepare_heterogeneous_data(["CCO"])[0]  # 9 atoms, padded to 16 in graph mode
@@ -408,6 +417,29 @@ def test_cuda_graph_shared_pool_and_lru_eviction():
     assert len(sampler._cuda_graphs) == 0
     sampler.sample_graphs(graphs[-1:], n_confs=1, timesteps=2)
     assert len(sampler._cuda_graphs) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph replay")
+def test_throughput_compacts_on_first_call_and_reuses_or_evicts_graphs():
+    model = _tiny_flow_model("cuda")
+    sampler = FastDenseSampler(model, throughput=True, max_cuda_graphs=1)
+    eager = FastDenseSampler(model, throughput=True, use_cuda_graphs=False)
+    data = _prepare_heterogeneous_data(["CCO", "C[C@H](O)F", "CC(=O)Oc1ccccc1C(=O)O"])
+    graphs = [data_to_dense_graph(d, mol_idx=i) for i, d in enumerate(data)]
+    for first, count, solver in [(0, 1, "euler"), (1, 1, "heun"), (0, 2, "euler")]:
+        selected = [graphs[first], graphs[2]]
+        kwargs = dict(n_confs=[count, 2], timesteps=2 + first, solver=solver)
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            torch.cuda.manual_seed(42)
+            expected = eager.sample_graphs(selected, **kwargs)
+            torch.cuda.manual_seed(42)
+            actual = sampler.sample_graphs(selected, **kwargs)
+        assert list(sampler._cuda_graphs) == [(count + 2, 21)]
+        for idx in (first, 2):
+            np.testing.assert_array_equal(actual[idx], expected[idx])
+    assert sampler.graph_stats.captures == 2
+    assert sampler.graph_stats.fallbacks == 0
+    assert sampler.graph_stats.hits == sampler.graph_stats.evictions == 1
 
 
 @pytest.mark.parametrize("index", [0, 1])

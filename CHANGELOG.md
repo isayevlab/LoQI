@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- BF16 CUDA inference fuses dense message passing, normalization and gated
+  updates. Use [`--throughput`](docs/inference.md#gpu-batching) or
+  `throughput=True` to combine small batches and capture CUDA graphs on
+  first use. Changing batch shapes can change seeded samples.
+
 ## 1.2.0rc1
 
 This release candidate keeps the default `loqi_flow_v1.1.0` checkpoint. The
