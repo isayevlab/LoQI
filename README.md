@@ -66,6 +66,11 @@ Each result is one RDKit molecule with multiple conformers. Inputs stay in
 order and hydrogens are explicit by default. See the [Python guide](docs/inference.md#python-workflows)
 for checkpoint reuse, relaxation and energy-ranked selection.
 
+For mixed-size libraries on CUDA, try `loqi sample --throughput -i library.smi -o library.sdf`
+or `generate_conformers(..., throughput=True)`.
+This combines small batches and reuses CUDA graphs. Batch shapes affect seeded
+samples. See [GPU batching](docs/inference.md#gpu-batching) for timing and memory tradeoffs.
+
 ## Choose a workflow
 
 | Goal | Start here |

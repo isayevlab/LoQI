@@ -188,6 +188,8 @@ shapes, the default flow checkpoint, and a graph cache under pressure.
 
 ```bash
 python scripts/benchmark_inference.py --output outputs/inference.json --profile
+python scripts/benchmark_inference.py --throughput-panel --repeats 5 \
+  --engines bf16-triton graphs throughput --output outputs/throughput.json
 python scripts/benchmark_inference.py --matrix --panels small macrocycles \
   --layouts uniform --counts 1 4 --steps 8 25 --solvers euler heun \
   --engines fp32-triton bf16-triton graphs --output outputs/subset.json
@@ -206,15 +208,38 @@ and reserved memory and inspect graph hits, captures and fallbacks. First
 invocations in one process can share kernel caches. Use fresh processes and
 compiler caches for independent cold-start comparisons.
 
-In one shared L40S pilot with PyTorch 2.9.1+cu128, Triton 3.5.1, seed 42 and
-Euler stepping, warmed median throughput in conformers per second was as follows.
+### Batched GPU results
 
-| Workload | BF16 Triton | BF16 Triton with CUDA graphs |
-| --- | ---: | ---: |
-| 16 conformers, up to 24 atoms, 8 steps | 50.63 | 147.30 |
-| 16 conformers, up to 56 atoms, 8 steps | 49.45 | 70.21 |
-| 4 conformers, 54–96 atoms, 25 steps | 2.05 | 9.07 |
+`--throughput-panel` tests six fixed workloads. The command above measures
+the installed code. To compare revisions, run this script with each revision's
+`src` on `PYTHONPATH`. Use `--engines bf16-triton graphs` for revisions
+without the [throughput option](../docs/inference.md#gpu-batching).
 
-Replay matched eager BF16 coordinates on these layouts. Changing precision
-can change the sampled conformers. The pilot measures software behavior on
-these inputs only. Verify energy, stereo and coverage on your own panel.
+The table reports **conformers per second** on one shared NVIDIA L40S with
+PyTorch 2.9.1+cu128 and Triton 3.5.1. Both reference columns use `50fda7e`.
+The throughput column includes the new BF16 kernels, compact batching and
+first-use graph capture. All runs used the same preloaded `loqi_flow_v1.1.0`
+weights, seed 42, 25 Euler steps and 187,500-pair budget. Requests alternated
+between implementations, reversing order each round. Rates use the median
+of five synchronized calls to `generate_conformers` after two warmups.
+These timings exclude loading, relaxation and export.
+
+| Workload | Reference eager | Reference graphs | Throughput | vs. eager | vs. graphs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Small, 16 conformers | 15.03 | 80.22 | 138.58 | 9.22× | 1.73× |
+| Medium, 16 conformers | 16.62 | 33.75 | 60.98 | 3.67× | 1.81× |
+| Mixed, 4 conformers | 2.11 | 9.49 | 17.73 | 8.39× | 1.87× |
+| Diverse, 8 conformers | 2.09 | 12.86 | 52.19 | 24.98× | 4.06× |
+| Library, 44 conformers | 15.02 | 28.39 | 53.77 | 3.58× | 1.89× |
+| Large ensemble, 256 conformers | 107.09 | 104.47 | 248.54 | 2.32× | 2.38× |
+
+The diverse request went from four denoising batches to one. The 256-conformer
+request already fit in one batch. Across one of each workload, summed median
+times were 13.07, 5.72 and 2.61 seconds respectively. GPU contention, kernel
+compilation and graph capture can substantially change timings, especially
+for one-off calls.
+
+Use `batch_shapes` and `coordinates_sha256` to compare matching layouts.
+All four unchanged layouts matched reference coordinates exactly on this
+panel. The mixed and diverse layouts changed the seeded noise. Check energy,
+stereo and coverage on your own molecules before adopting a new layout.

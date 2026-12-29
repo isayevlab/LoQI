@@ -232,13 +232,11 @@ checkpoints, for example `load_model("my-flow.ckpt", config="loqi_flow.yaml")`.
   50 atoms per molecule. Its default corresponds to 3,750 atoms at that size.
   If one padded graph exceeds the budget, increase it only if memory allows.
 - **Precision and compilation.** `--precision auto` uses BF16 where supported
-  on CUDA and FP32 on CPU. Choose `--compile` or `--cuda-graphs` for repeated
-  GPU workloads. Compilation takes precedence if both are set. `--no-fast`
-  selects the legacy sampler. CUDA graphs are opt-in. The first batch of a
-  new shape runs eagerly, repeated shapes can be captured, and infrequent
-  shapes can fall back to eager execution when the cache is busy. The default
-  `--max-cuda-graphs` is eight. Evaluate numerical and timing behavior on your
-  own molecules before changing precision or enabling compilation.
+  on CUDA and FP32 on CPU. The BF16 CUDA path uses Triton when available
+  to fuse distance features, masked normalization, messages and updates.
+  Use `--no-triton` for PyTorch operations or `--no-fast` for the legacy
+  sampler. `--compile` takes precedence over `--cuda-graphs`. Evaluate
+  precision and speed on representative inputs.
 - **Repeatability.** The default seed is 42. `--random-seed` or `seed=None`
   allows the random streams to advance. Seeded API requests preserve caller
   RNG state, including on failure. Loading the model inside the call or
@@ -251,6 +249,48 @@ checkpoints, for example `load_model("my-flow.ckpt", config="loqi_flow.yaml")`.
   in one call for throughput. Use `loaded.clear_cuda_graphs()` to release
   captures or `loaded.clear_sampler_cache()` to also release the dense model
   copies. Both keep the original checkpoint in memory.
+
+### GPU batching
+
+Use one request for many molecules. For example, these commands use the
+default checkpoint and 25 Euler steps.
+
+```bash
+loqi sample -i library.smi -n 4 --throughput --summary-json timings.json -o library.sdf
+```
+
+```python
+from loqi import generate_conformers, load_model
+
+loaded = load_model(device="cuda", throughput=True)
+mols = generate_conformers(["CCO", "C[C@H](O)F", "CC(=O)Oc1ccccc1C(=O)O"],
+                           n_conformers=[2, 4, 2], model=loaded, seed=42)
+```
+
+| Mode | Packing and CUDA graph behavior |
+| --- | --- |
+| Default | Groups similar sizes and pads each batch to its largest molecule. Runs eagerly. |
+| `--cuda-graphs` | Uses fixed size buckets. A new shape runs eagerly first. Repeat shapes can be captured, and occasional shapes can fall back to eager execution when the cache is busy. |
+| `--throughput` | Combines adjacent groups when expected launch savings outweigh the extra padding. Captures each new shape immediately and evicts the least recently used graph when full. |
+
+Both graph modes reuse one denoising step across the trajectory. Capture
+and kernel compilation take time on the first call. A few sampling steps
+or many changing shapes can favor eager execution. `--max-cuda-graphs`
+defaults to eight. The graph pool can retain reserved GPU memory. Compact
+batches respect the same padded pair budget and can use more pairs per
+batch. Keep the default mode if fixed seeded coordinates matter.
+
+Set `throughput=True` on `load_model` or a single `generate_conformers`
+call. An explicit `use_cuda_graphs=False` keeps compact packing and disables
+capture. The option requires the fast sampler and is incompatible with
+`--compile`. CPU inference and unsupported backbones use their usual paths.
+Check `settings.throughput` in the CLI summary or
+`mol.GetBoolProp("loqi_throughput")` in Python for the active mode.
+
+Changing batch shapes changes the noise drawn for a fixed seed. Compare
+coordinates with matching layouts, and check stereo, geometry and ensemble
+coverage when changing layouts. The [GPU benchmark](../scripts/README.md#benchmark-the-inference-api)
+includes both short mixed requests and large single-batch ensembles.
 
 ## Terminal interface
 
