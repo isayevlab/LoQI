@@ -430,7 +430,6 @@ def generate_conformers(
         if len(n_confs_per_mol) != len(items):
             raise ValueError("n_conformers sequence length must match the number of input SMILES.")
 
-    edge_budget = int(batch_atoms) * TARGET_MOLECULE_SIZE if batch_atoms is not None else DEFAULT_EDGE_BUDGET
     fast_requested = fast if fast is not None else getattr(model, "fast", True)
     with featurize.legacy_stereo_perception():
         mols: list[Chem.Mol] = []
@@ -439,13 +438,6 @@ def generate_conformers(
                 mols.append(featurize.prepare_rdkit_molecule(item, add_hs=add_hs))
             else:
                 mols.append(featurize.prepare_molecule(item, add_hs=add_hs)[0])
-        if fast_requested:
-            # Check before allocating any quadratic RDKit adjacency matrices.
-            for mol in mols:
-                validate_dense_size(mol.GetNumAtoms(), edge_budget=edge_budget, use_buckets=False)
-        unique_data_list = featurize.mols_to_data_list(
-            mols, 1, use_3d_input=False, use_stereo_bonds=use_stereo_bonds, c_chirality=c_chirality
-        )
 
     loaded = (
         model
@@ -491,7 +483,16 @@ def generate_conformers(
 
     effective_steps = loaded.default_steps if steps is None else int(steps)
     if fast_sampler is not None:
+        # Only the dense engine pads graphs. Validate the actual bucket width
+        # before constructing quadratic adjacency matrices for this request.
+        edge_budget = int(batch_atoms) * TARGET_MOLECULE_SIZE if batch_atoms is not None else DEFAULT_EDGE_BUDGET
         use_buckets = fast_sampler.compile_model or fast_sampler.use_cuda_graphs
+        for mol in mols:
+            validate_dense_size(mol.GetNumAtoms(), edge_budget=edge_budget, use_buckets=use_buckets)
+        with featurize.legacy_stereo_perception():
+            unique_data_list = featurize.mols_to_data_list(
+                mols, 1, use_3d_input=False, use_stereo_bonds=use_stereo_bonds, c_chirality=c_chirality
+            )
         preserve_stereo = bool(getattr(loaded.model.batch_preprocessor, "preserve_stereo_edges", False))
         unique_graphs = [
             data_to_dense_graph(

@@ -25,6 +25,9 @@ def test_rdkit_inputs_are_normalized_without_mutation(monkeypatch):
         raise RuntimeError("captured")
 
     monkeypatch.setattr(api.featurize, "mols_to_data_list", capture)
+    sampler = SimpleNamespace(compile_model=False, use_cuda_graphs=False)
+    stub = SimpleNamespace(default_batch_size=1, default_steps=1, get_fast_sampler=lambda **kw: sampler)
+    monkeypatch.setattr(api, "load_model", lambda *a, **kw: stub)
     for item in (mol, Chem.AddHs(mol), original):
         with pytest.raises(RuntimeError, match="captured"):
             api.generate_conformers(item)
@@ -112,6 +115,34 @@ def test_legacy_discrete_timestep_validation():
     loaded = SimpleNamespace(default_steps=25, is_flow_model=False)
     with pytest.raises(ValueError, match="require steps=25"):
         list(api.iter_sampled_batches(loaded, [], steps=1))
+
+
+@pytest.mark.parametrize("preloaded", [True, False])
+def test_custom_backbone_fallback_ignores_dense_budget(tmp_path, monkeypatch, preloaded):
+    # Explicit-H ethanol needs 81 dense pairs. A legacy batch of one still fits.
+    cfg = SimpleNamespace(data={}, interpolant={"type": "flow"})
+    loaded = api.LoadedModel(object(), cfg, "custom", tmp_path / "custom.ckpt", torch.device("cpu"))
+    monkeypatch.setattr(api, "load_model", lambda *a, **kw: loaded)
+
+    def legacy(loaded, loader, steps):
+        for batch in loader:
+            yield batch, [np.zeros((9, 3))]
+
+    monkeypatch.setattr(api, "iter_sampled_batches", legacy)
+    model = loaded if preloaded else loaded.checkpoint
+    (mol,) = api.generate_conformers("CCO", 1, model=model, batch_atoms=1, steps=1, device="cpu")
+    assert mol.GetProp("loqi_engine") == "legacy"
+    assert mol.GetNumConformers() == 1
+
+
+def test_dense_preflight_checks_padded_size_before_featurizing(tmp_path, monkeypatch):
+    loaded = api.LoadedModel(object(), SimpleNamespace(data={}), "dense", tmp_path, torch.device("cpu"))
+    sampler = SimpleNamespace(compile_model=False, use_cuda_graphs=True)
+    monkeypatch.setattr(loaded, "get_fast_sampler", lambda **kw: sampler)
+    monkeypatch.setattr(api.featurize, "mols_to_data_list", lambda *a, **kw: pytest.fail("premature allocation"))
+    # A 9-atom graph fits in 100 pairs before padding, but its 16-atom bucket does not.
+    with pytest.raises(ValueError, match="edge budget"):
+        api.generate_conformers("CCO", 1, model=loaded, batch_atoms=2, steps=1)
 
 
 def test_legacy_irmsd_uses_source_indices(tmp_path, monkeypatch):
