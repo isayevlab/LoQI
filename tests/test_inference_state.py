@@ -104,11 +104,40 @@ def test_sampler_cache_ignores_inactive_settings_and_is_bounded(monkeypatch, tmp
     monkeypatch.setattr(api, "FastDenseSampler", lambda *a, **kw: object())
     loaded = api.LoadedModel(None, SimpleNamespace(data={}), "test", tmp_path, torch.device("cpu"))
     first = loaded.get_fast_sampler()
+    assert loaded.get_fast_sampler(throughput=True) is first
     assert loaded.get_fast_sampler(max_cuda_graphs=42, compile_dynamic=False, use_triton=False) is first
     loaded.device = torch.device("cuda")
     for n in range(1, 10):
         loaded.get_fast_sampler(use_cuda_graphs=True, max_cuda_graphs=n)
     assert len(loaded._fast_samplers) == api._MAX_SAMPLER_VARIANTS
+
+
+def test_throughput_sampler_settings_are_isolated(monkeypatch, tmp_path):
+    monkeypatch.setattr(api, "can_use_fast_dense_engine", lambda model: True)
+    monkeypatch.setattr(api, "FastDenseSampler", lambda *a, **kw: SimpleNamespace(**kw))
+    loaded = api.LoadedModel(None, SimpleNamespace(data={}), "test", tmp_path, torch.device("cuda"))
+    standard = loaded.get_fast_sampler(use_cuda_graphs=True)
+    compact = loaded.get_fast_sampler(throughput=True)
+    assert standard.use_cuda_graphs and not standard.throughput
+    assert compact.use_cuda_graphs and compact.throughput
+    loaded.throughput = True
+    assert not loaded.get_fast_sampler(throughput=False).use_cuda_graphs
+    assert loaded.get_fast_sampler() is compact
+    loaded.use_cuda_graphs = False
+    eager = loaded.get_fast_sampler()
+    assert eager.throughput and not eager.use_cuda_graphs
+    assert loaded.get_fast_sampler(use_cuda_graphs=True) is compact
+    with pytest.raises(ValueError, match="throughput"):
+        api.generate_conformers("CCO", model=loaded, fast=False, seed=None)
+
+
+@pytest.mark.parametrize("incompatible", [{"fast": False}, {"compile_model": True}])
+def test_throughput_conflicts_before_download(incompatible, monkeypatch):
+    monkeypatch.setattr(api, "checkpoint_path", lambda *a, **kw: pytest.fail("unexpected download"))
+    with pytest.raises(ValueError, match="throughput"):
+        api.load_model(throughput=True, **incompatible)
+    with pytest.raises(ValueError, match="throughput"):
+        api.generate_conformers("CCO", throughput=True, **incompatible)
 
 
 def test_legacy_discrete_timestep_validation():
@@ -137,7 +166,7 @@ def test_custom_backbone_fallback_ignores_dense_budget(tmp_path, monkeypatch, pr
 
 def test_dense_preflight_checks_padded_size_before_featurizing(tmp_path, monkeypatch):
     loaded = api.LoadedModel(object(), SimpleNamespace(data={}), "dense", tmp_path, torch.device("cpu"))
-    sampler = SimpleNamespace(compile_model=False, use_cuda_graphs=True)
+    sampler = SimpleNamespace(compile_model=False, use_cuda_graphs=True, throughput=False)
     monkeypatch.setattr(loaded, "get_fast_sampler", lambda **kw: sampler)
     monkeypatch.setattr(api.featurize, "mols_to_data_list", lambda *a, **kw: pytest.fail("premature allocation"))
     # A 9-atom graph fits in 100 pairs before padding, but its 16-atom bucket does not.

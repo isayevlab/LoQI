@@ -419,6 +419,29 @@ def test_cuda_graph_shared_pool_and_lru_eviction():
     assert len(sampler._cuda_graphs) == 0
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph replay")
+def test_throughput_compacts_on_first_call_and_reuses_or_evicts_graphs():
+    model = _tiny_flow_model("cuda")
+    sampler = FastDenseSampler(model, throughput=True, max_cuda_graphs=1)
+    eager = FastDenseSampler(model, throughput=True, use_cuda_graphs=False)
+    data = _prepare_heterogeneous_data(["CCO", "C[C@H](O)F", "CC(=O)Oc1ccccc1C(=O)O"])
+    graphs = [data_to_dense_graph(d, mol_idx=i) for i, d in enumerate(data)]
+    for first, count, solver in [(0, 1, "euler"), (1, 1, "heun"), (0, 2, "euler")]:
+        selected = [graphs[first], graphs[2]]
+        kwargs = dict(n_confs=[count, 2], timesteps=2 + first, solver=solver)
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            torch.cuda.manual_seed(42)
+            expected = eager.sample_graphs(selected, **kwargs)
+            torch.cuda.manual_seed(42)
+            actual = sampler.sample_graphs(selected, **kwargs)
+        assert list(sampler._cuda_graphs) == [(count + 2, 21)]
+        for idx in (first, 2):
+            np.testing.assert_array_equal(actual[idx], expected[idx])
+    assert sampler.graph_stats.captures == 2
+    assert sampler.graph_stats.fallbacks == 0
+    assert sampler.graph_stats.hits == sampler.graph_stats.evictions == 1
+
+
 @pytest.mark.parametrize("index", [0, 1])
 def test_replay_refreshes_static_inputs_after_molecule_change(index):
     if torch.cuda.device_count() <= index:

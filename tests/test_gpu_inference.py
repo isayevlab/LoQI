@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
 from torch_geometric.data import Batch
 
-from loqi import DEFAULT_MODEL, MODELS, featurize, load_model
+from loqi import DEFAULT_MODEL, MODELS, featurize, generate_conformers, load_model
 from loqi.fast_inference import _unwrap_eval_module, data_to_dense_graph, pack_dense_batches
 from loqi.registry import default_cache_dir, sha256sum
 from megalodon.dynamics.fn_model import MegaFNV3Conf
@@ -67,3 +68,23 @@ def test_velocity_on_frozen_inputs(loaded, precision, triton):
     print(f"{precision=} {triton=} {max_abs=} {rms=}")
     if precision == "fp32":
         assert max_abs <= 5e-4
+
+
+def test_throughput_api_preserves_order_and_replays_with_matching_noise(loaded):
+    # Eight 21-atom rows need 3,528 pairs, just inside a 71 * 50 pair budget.
+    smiles = ["CC(=O)Oc1ccccc1C(=O)O", "CCO", "C[C@H](O)F"]
+    counts = [2, 4, 2]
+    options = dict(model=loaded, steps=3, seed=42, throughput=True, batch_atoms=71)
+    expected = generate_conformers(smiles, counts, use_cuda_graphs=False, **options)
+    batches = []
+    for _ in range(2):
+        mols = generate_conformers(smiles, counts, on_batch=lambda *args: batches.append(args), **options)
+        assert [m.GetNumAtoms() for m in mols] == [21, 9, 9]
+        assert [m.GetNumConformers() for m in mols] == counts
+        for mol, ref in zip(mols, expected, strict=True):
+            assert mol.GetBoolProp("loqi_throughput")
+            for conf, original in zip(mol.GetConformers(), ref.GetConformers(), strict=True):
+                np.testing.assert_array_equal(conf.GetPositions(), original.GetPositions())
+    assert batches == [(1, 1, 8), (1, 1, 8)]
+    stats = loaded.get_fast_sampler(throughput=True).graph_stats
+    assert (stats.captures, stats.hits, stats.fallbacks) == (1, 1, 0)

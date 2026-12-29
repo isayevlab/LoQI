@@ -159,27 +159,46 @@ def data_to_dense_graph(
     )
 
 
-def _build_dense_batch(chunk_entries: list[tuple[DenseMolGraph, int]], actual_pad: int) -> DenseBatch:
+_Entries = list[tuple[DenseMolGraph, int]]
+_Chunk = tuple[_Entries, int, int]  # entries, replica count, padded width
+
+
+def _build_dense_batch(chunk_entries: _Entries, actual_pad: int) -> DenseBatch:
     """Assemble a DenseBatch storing only unique molecules + replica indices."""
     U = len(chunk_entries)
-    unique_h_idx = torch.zeros((U, actual_pad), dtype=torch.long)
-    unique_charge_idx = torch.zeros((U, actual_pad), dtype=torch.long)
-    unique_edge_mat = torch.zeros((U, actual_pad, actual_pad), dtype=torch.long)
-    unique_node_mask = torch.zeros((U, actual_pad), dtype=torch.bool)
+    # Entries are size-sorted. When even the smallest graph fills the width,
+    # stack once per tensor rather than assigning every row in Python.
+    if chunk_entries[0][0].n_atoms == actual_pad:
+        unique_h_idx = torch.stack([g.h_idx for g, _ in chunk_entries]).long()
+        unique_charge_idx = torch.stack([g.charge_idx for g, _ in chunk_entries]).long()
+        unique_edge_mat = torch.stack([g.edge_mat for g, _ in chunk_entries]).long()
+        unique_node_mask = torch.ones((U, actual_pad), dtype=torch.bool)
+    else:
+        # Pad directly into host buffers. NumPy slice copies avoid dispatching
+        # several PyTorch operations per row. from_numpy shares the buffers.
+        h = np.zeros((U, actual_pad), dtype=np.int64)
+        charges = np.zeros_like(h)
+        edges = np.zeros((U, actual_pad, actual_pad), dtype=np.int64)
+        mask = np.zeros((U, actual_pad), dtype=np.bool_)
+        for i, (g, _) in enumerate(chunk_entries):
+            n = g.n_atoms
+            h[i, :n] = g.h_idx.numpy(force=True)
+            charges[i, :n] = g.charge_idx.numpy(force=True)
+            edges[i, :n, :n] = g.edge_mat.numpy(force=True)
+            mask[i, :n] = True
+        unique_h_idx = torch.from_numpy(h)
+        unique_charge_idx = torch.from_numpy(charges)
+        unique_edge_mat = torch.from_numpy(edges)
+        unique_node_mask = torch.from_numpy(mask)
 
     replica_list: list[int] = []
     mol_indices: list[int] = []
     atom_counts: list[int] = []
 
     for u_idx, (g, rep_count) in enumerate(chunk_entries):
-        n = g.n_atoms
-        unique_h_idx[u_idx, :n] = g.h_idx
-        unique_charge_idx[u_idx, :n] = g.charge_idx
-        unique_edge_mat[u_idx, :n, :n] = g.edge_mat
-        unique_node_mask[u_idx, :n] = True
         replica_list.extend([u_idx] * rep_count)
         mol_indices.extend([g.mol_idx] * rep_count)
-        atom_counts.extend([n] * rep_count)
+        atom_counts.extend([g.n_atoms] * rep_count)
 
     return DenseBatch(
         unique_h_idx=unique_h_idx,
@@ -193,6 +212,51 @@ def _build_dense_batch(chunk_entries: list[tuple[DenseMolGraph, int]], actual_pa
     )
 
 
+def _batch_cost(pairs: int) -> int:
+    # Approximate GPU latency in equivalent padded pairs. Launch overhead
+    # dominates short requests. Beyond 40k pairs, work scales more steeply.
+    return 20_000 + pairs + max(0, pairs - 40_000) // 2
+
+
+def _compact_chunks(chunks: list[_Chunk], budget: int) -> list[_Chunk]:
+    """Find the least-cost contiguous merges without changing replica order."""
+    # Dynamic programming over existing batches, never over individual replicas.
+    # Full batches terminate the backward search immediately.
+    costs = [0]
+    starts = []
+    for end, (_, count, width) in enumerate(chunks):
+        square = width * width
+        cost = costs[-1] + _batch_cost(count * square)
+        first = end
+        for start in range(end - 1, -1, -1):
+            count += chunks[start][1]
+            pairs = count * square
+            if pairs > budget:
+                break
+            candidate = costs[start] + _batch_cost(pairs)
+            if candidate < cost:
+                cost, first = candidate, start
+        costs.append(cost)
+        starts.append(first)
+
+    merged = []
+    stop = len(chunks)
+    while stop:
+        start = starts[stop - 1]
+        if start == stop - 1:
+            merged.append(chunks[start])
+        else:
+            entries = []
+            count = 0
+            for group, size, _ in chunks[start:stop]:
+                entries.extend(group)
+                count += size
+            merged.append((entries, count, chunks[stop - 1][2]))
+        stop = start
+    merged.reverse()
+    return merged
+
+
 def pack_dense_batches(
     unique_graphs: Sequence[DenseMolGraph],
     n_confs: int | Sequence[int],
@@ -201,6 +265,7 @@ def pack_dense_batches(
     use_buckets: bool = True,
     bucket_sizes: tuple[int, ...] = DEFAULT_SIZE_BUCKETS,
     max_size_spread: int = DEFAULT_EAGER_MAX_SIZE_SPREAD,
+    compact: bool = False,
 ) -> list[DenseBatch]:
     """Pack heterogeneous molecules and their conformer replicas into tight dense batches.
 
@@ -209,6 +274,10 @@ def pack_dense_batches(
     - When ``use_buckets=False`` (eager mode), uses greedy sliding-window packing along
       the sorted molecule list bounded by ``edge_budget`` and ``max_size_spread`` for
       minimal edge padding waste (<3% on diverse ChEMBL libraries).
+    - With ``compact=True`` adjacent batches can share the larger width, even across
+      size windows, when the estimated launch savings outweigh extra padded work.
+      This retains the pair budget and replica order but can change seeded draws
+      because the sampler generates noise for the padded batch shape.
     - Replicas of the same molecule are stored once per batch and expanded on GPU.
     """
     if not unique_graphs:
@@ -231,70 +300,35 @@ def pack_dense_batches(
     validate_dense_size(
         sorted_pairs[-1][0].n_atoms, edge_budget=budget, use_buckets=use_buckets, bucket_sizes=bucket_sizes
     )
-    batches: list[DenseBatch] = []
+    # Widths are nondecreasing in both modes. A fixed bucket is a window
+    # whose allowable width spread is zero.
+    spread = 0 if use_buckets else max_size_spread
+    chunks: list[_Chunk] = []
+    entries: _Entries = []
+    used = min_width = prev_width = 0
+    for graph, remaining in sorted_pairs:
+        width = pick_bucket_size(graph.n_atoms, bucket_sizes) if use_buckets else graph.n_atoms
+        capacity = budget // (width * width)
+        if used and (width - min_width > spread or used >= capacity):
+            chunks.append((entries, used, prev_width))
+            entries, used = [], 0
+        while remaining:
+            if not used:
+                min_width = width
+            take = min(remaining, capacity - used)
+            entries.append((graph, take))
+            used += take
+            remaining -= take
+            if used == capacity:
+                chunks.append((entries, used, width))
+                entries, used = [], 0
+        prev_width = width
+    if used:
+        chunks.append((entries, used, prev_width))
 
-    if use_buckets:
-        bucket_groups: dict[int, list[tuple[DenseMolGraph, int]]] = {}
-        for g, count in sorted_pairs:
-            n_pad = pick_bucket_size(g.n_atoms, bucket_sizes)
-            bucket_groups.setdefault(n_pad, []).append((g, count))
-
-        for n_pad in sorted(bucket_groups):
-            max_b = budget // (n_pad * n_pad)
-            cur_entries: list[tuple[DenseMolGraph, int]] = []
-            cur_b = 0
-            for g, rem in bucket_groups[n_pad]:
-                while rem > 0:
-                    space = max_b - cur_b
-                    if space <= 0:
-                        batches.append(_build_dense_batch(cur_entries, n_pad))
-                        cur_entries = []
-                        cur_b = 0
-                        space = max_b
-                    take = min(rem, space)
-                    cur_entries.append((g, take))
-                    cur_b += take
-                    rem -= take
-            if cur_entries:
-                batches.append(_build_dense_batch(cur_entries, n_pad))
-    else:
-        # Greedy sliding-window packing along sorted atom counts (near-zero padding waste).
-        cur_entries = []
-        cur_b = 0
-        cur_min_n = 0
-        cur_max_n = 0
-
-        for g, rem in sorted_pairs:
-            n = g.n_atoms
-            max_b_for_n = budget // (n * n)
-            while rem > 0:
-                if cur_entries:
-                    new_max_n = max(cur_max_n, n)
-                    spread_ok = (new_max_n - cur_min_n) <= max_size_spread
-                    max_b_combined = budget // (new_max_n * new_max_n)
-                    if not spread_ok or cur_b >= max_b_combined:
-                        batches.append(_build_dense_batch(cur_entries, cur_max_n))
-                        cur_entries = []
-                        cur_b = 0
-                if not cur_entries:
-                    cur_min_n = n
-                    cur_max_n = n
-                    space = max_b_for_n
-                else:
-                    cur_max_n = max(cur_max_n, n)
-                    space = budget // (cur_max_n * cur_max_n) - cur_b
-                take = min(rem, space)
-                cur_entries.append((g, take))
-                cur_b += take
-                rem -= take
-                if cur_b >= budget // (cur_max_n * cur_max_n):
-                    batches.append(_build_dense_batch(cur_entries, cur_max_n))
-                    cur_entries = []
-                    cur_b = 0
-        if cur_entries:
-            batches.append(_build_dense_batch(cur_entries, cur_max_n))
-
-    return batches
+    if compact and len(chunks) > 1:
+        chunks = _compact_chunks(chunks, budget)
+    return [_build_dense_batch(entries, width) for entries, _, width in chunks]
 
 
 def _unwrap_eval_module(wrapper):
@@ -357,10 +391,11 @@ class FastDenseSampler:
         compile_model: bool = False,
         compile_mode: str = "default",
         compile_dynamic: bool = True,
-        use_cuda_graphs: bool = False,
+        use_cuda_graphs: bool | None = None,
         max_cuda_graphs: int = DEFAULT_MAX_CUDA_GRAPHS,
         use_triton: bool = True,
         scale_coords: float = 1.0,
+        throughput: bool = False,
     ):
         if not can_use_fast_dense_engine(model):
             raise ValueError("The dense engine requires a full-edge MegaFNV3Conf with scale_dist_features=4.")
@@ -370,6 +405,11 @@ class FastDenseSampler:
         self.precision = precision
         self.compute_dtype = resolve_precision(precision, self.device)
         self.compile_model = bool(compile_model and self.device.type == "cuda")
+        self.throughput = bool(throughput and self.device.type == "cuda")
+        if use_cuda_graphs is None:
+            use_cuda_graphs = self.throughput
+        if self.throughput and self.compile_model:
+            raise ValueError("throughput=True is incompatible with compile_model=True.")
         self.compile_mode = compile_mode
         self.compile_dynamic = bool(compile_dynamic)
         if self.compile_model and use_cuda_graphs:
@@ -441,21 +481,21 @@ class FastDenseSampler:
         return (x_m - x_m.sum(dim=1, keepdim=True) * inv_n) * node_mask_f
 
     def _admit_shape(self, key: tuple[int, int], now: int) -> bool:
-        """Require two uses and avoid evicting active shapes during cyclic workloads."""
+        """Capture immediately for throughput. Otherwise protect active shapes from churn."""
         window = 2 * self.max_cuda_graphs
-        if key not in self._pending_shapes:
+        if not self.throughput and key not in self._pending_shapes:
             self._pending_shapes[key] = None
             if len(self._pending_shapes) > window:
                 self._pending_shapes.popitem(last=False)
             return False
         if len(self._cuda_graphs) >= self.max_cuda_graphs:
             oldest = next(iter(self._cuda_graphs.values()))
-            if now - oldest.last_use <= window:
+            if not self.throughput and now - oldest.last_use <= window:
                 self._pending_shapes.move_to_end(key)
                 return False
             self._cuda_graphs.popitem(last=False)
             self.graph_stats.evictions += 1
-        del self._pending_shapes[key]
+        self._pending_shapes.pop(key, None)
         return True
 
     # Cached buffers must remain writable on a later call outside inference_mode.
@@ -725,12 +765,13 @@ class FastDenseSampler:
         if solver not in {"euler", "heun"}:
             raise ValueError(f"Unsupported solver {solver!r}; expected 'euler' or 'heun'.")
         if use_buckets is None:
-            use_buckets = self.compile_model or self.use_cuda_graphs
+            use_buckets = (self.compile_model or self.use_cuda_graphs) and not self.throughput
         batches = pack_dense_batches(
             unique_graphs,
             n_confs,
             edge_budget=edge_budget,
             use_buckets=use_buckets,
+            compact=self.throughput,
         )
         results: dict[int, list[np.ndarray]] = {g.mol_idx: [] for g in unique_graphs}
         total_batches = len(batches)
