@@ -105,7 +105,7 @@ jobs:
           PY
       - name: Install each artifact outside the source checkout
         run: |
-          uv venv
+          uv venv --clear --python 3.12
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           export PATH="$PWD/.venv/bin:$PATH"
           uv pip install "torch>=2.8,<2.14" --index-url https://download.pytorch.org/whl/cpu
@@ -126,7 +126,7 @@ jobs:
           python-version: "3.12"
       - name: Run CUDA tests and sampling pilot
         run: |
-          uv venv
+          uv venv --clear --python 3.12
           export PATH="$PWD/.venv/bin:$PATH"
           uv pip install -e ".[dev,postprocess]"
           python -c 'import torch, triton; assert torch.cuda.is_available()'
