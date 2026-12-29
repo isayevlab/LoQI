@@ -131,7 +131,7 @@ jobs:
           uv pip install -e ".[dev,postprocess]"
           python -c 'import torch, triton; assert torch.cuda.is_available()'
           loqi download
-          pytest -o addopts="" tests/test_fast_inference.py tests/test_gpu_inference.py -ra
+          pytest -o addopts="" tests/test_fast_inference.py tests/test_gpu_inference.py tests/test_gpu_kernels.py -ra
           python scripts/benchmark_inference.py --output outputs/benchmark.json
       - uses: actions/upload-artifact@v4
         with:

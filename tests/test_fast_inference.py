@@ -76,6 +76,15 @@ def test_bf16_preserves_normalization_weights_before_rounding():
     assert model.coord_pred.weight.dtype == torch.float32
 
 
+def test_triton_offset_limits_without_allocating_large_batches():
+    model = MegaFNV3Conf(num_layers=1, invariant_node_feat_dim=256, invariant_edge_feat_dim=64, n_vector_features=64)
+    fast = FastDenseMegaFNV3Conf(model)
+    assert fast._fits_triton_grid(511, 128)
+    assert not fast._fits_triton_grid(513, 128)  # [513, 128, 128, 256] overflows int32
+    assert not fast._fits_triton_grid(2**20, 1)  # 2,048-wide SwiGLU projection
+    assert not fast._fits_triton_grid(1, 65536)
+
+
 @pytest.mark.parametrize("bucketed,budget", [(False, 80), (True, 255)])
 def test_dense_size_guard_before_quadratic_allocation(monkeypatch, bucketed, budget):
     data = _prepare_heterogeneous_data(["CCO"])[0]  # 9 atoms, padded to 16 in graph mode

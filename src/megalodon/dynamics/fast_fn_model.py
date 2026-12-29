@@ -19,6 +19,11 @@ except ImportError:
     tl = None
     _HAS_TRITON = False
 
+if _HAS_TRITON and torch.version.cuda is not None:
+    from megalodon.dynamics import dense_kernels
+else:
+    dense_kernels = None
+
 
 if _HAS_TRITON:
 
@@ -213,6 +218,7 @@ class FastDenseMegaFNV3Conf(nn.Module):
         super().__init__()
         self.compute_dtype = compute_dtype
         self.use_triton = bool(use_triton and _HAS_TRITON)
+        self.fuse_kernels = self.use_triton and dense_kernels is not None
 
         # Keep an isolated copy in compute_dtype so original EMA model stays untouched.
         model_copy = copy.deepcopy(orig_model).eval()
@@ -234,9 +240,15 @@ class FastDenseMegaFNV3Conf(nn.Module):
         ] = []
         self._ln_params: list[dict[str, tuple[torch.Tensor | None, torch.Tensor | None, float]]] = []
 
+        # Triton pointer arithmetic uses signed 32-bit element offsets. Include
+        # the widest temporary projections, even for custom checkpoint widths.
+        node_width = 3 * model_copy.n_vector_features
+        pair_width = max(4 * model_copy.dist_projection.out_features, model_copy.n_vector_features)
         for idx, (dit, egnn) in enumerate(zip(model_copy.dit_layers, model_copy.egnn_layers, strict=True)):
             h_dim = dit.hidden_size
             e_dim = dit.edge_hidden_size
+            node_width = max(node_width, 6 * h_dim, 6 * e_dim, dit.ffn[0].out_features)
+            pair_width = max(pair_width, h_dim, e_dim, dit.ffn_edge[0].out_features)
             fe0 = dit.feature_embedder.layers[0]
             w_src = fe0.weight[:, :h_dim].contiguous()
             w_tgt = fe0.weight[:, h_dim : 2 * h_dim].contiguous()
@@ -285,6 +297,16 @@ class FastDenseMegaFNV3Conf(nn.Module):
             self.register_buffer(f"_xnorm_{idx}_w", x_w32, persistent=False)
             ln_dict["x_norm"] = (x_w32, None, float(egnn.x_norm.eps))
             self._ln_params.append(ln_dict)
+        self._max_triton_nodes = (2**31 - 1) // node_width
+        self._max_triton_pairs = (2**31 - 1) // pair_width
+
+    def _fits_triton_grid(self, batch: int, width: int) -> bool:
+        """Check CUDA grid Y limits and tensor offsets before launching any dense kernels."""
+        return (
+            width <= 65535
+            and batch * width <= self._max_triton_nodes
+            and batch * width * width <= self._max_triton_pairs
+        )
 
     @staticmethod
     def _ln_nodes(
@@ -386,57 +408,90 @@ class FastDenseMegaFNV3Conf(nn.Module):
 
         args = t_norm[:, None].float() * self._t_freqs[None]
         t_freq = torch.cat([torch.cos(args), torch.sin(args)], dim=-1).to(dtype)
-        te_h = o.node_time_embedding.mlp(t_freq)
+        # Every DiTe block starts both AdaLN projections with the same SiLU.
+        mod_h = F.silu(o.node_time_embedding.mlp(t_freq))
         te_e = o.edge_time_embedding.mlp(t_freq)
+        mod_e = F.silu(te_e)
 
-        use_triton_now = self.use_triton and X.is_cuda
+        use_triton_now = self.use_triton and X.is_cuda and self._fits_triton_grid(B, N)
+        # Keep PyTorch's autograd and compiler paths. The fused kernels address
+        # one contiguous batch item per CUDA grid Y index on the current stream.
+        fused = (
+            use_triton_now and self.fuse_kernels and dtype == torch.bfloat16
+            and not torch.compiler.is_compiling() and not torch.is_grad_enabled()
+            and B <= 65535 and X.device.index == torch.cuda.current_device()
+            and H_emb.is_contiguous() and E_emb.is_contiguous()
+            and node_mask.is_contiguous() and pair_mask.is_contiguous()
+        )
+        norm_nodes = dense_kernels.graph_norm if fused else self._ln_nodes
+        norm_edges = dense_kernels.graph_norm if fused else self._ln_edges
 
         for idx, (dit, egnn) in enumerate(zip(o.dit_layers, o.egnn_layers, strict=True)):
             lns = self._ln_params[idx]
 
             # 1) coord2distfn on dist_projection(pos) [B, N, 3, D]
             proj_pos = o.dist_projection(pos)
-            p_src = proj_pos.unsqueeze(2)
-            p_tgt = proj_pos.unsqueeze(1)
-            diff = p_src - p_tgt
-            radial = (diff * diff).sum(dim=3)
-            dotp = (p_src * p_tgt).sum(dim=3)
-            norms = (proj_pos.float() ** 2).sum(dim=2).clamp(min=1e-6).sqrt().to(dtype)
-            dist = torch.cat(
-                [
-                    radial,
-                    dotp,
-                    norms.unsqueeze(2).expand(-1, -1, N, -1),
-                    norms.unsqueeze(1).expand(-1, N, -1, -1),
-                ],
-                dim=-1,
-            )
+            if fused:
+                dist = dense_kernels.distances(proj_pos, full=True)
+            else:
+                p_src = proj_pos.unsqueeze(2)
+                p_tgt = proj_pos.unsqueeze(1)
+                diff = p_src - p_tgt
+                radial = (diff * diff).sum(dim=3)
+                dotp = (p_src * p_tgt).sum(dim=3)
+                norms = (proj_pos.float() ** 2).sum(dim=2).clamp(min=1e-6).sqrt().to(dtype)
+                dist = torch.cat(
+                    [
+                        radial,
+                        dotp,
+                        norms.unsqueeze(2).expand(-1, -1, N, -1),
+                        norms.unsqueeze(1).expand(-1, N, -1, -1),
+                    ],
+                    dim=-1,
+                )
 
             # 2) DiTeBlock with factored projections
             s_msa, sc_msa, g_msa, s_mlp, sc_mlp, g_mlp = (
-                dit.adaLN_modulation(te_h).unsqueeze(1).chunk(6, dim=-1)
+                dit.adaLN_modulation[1](mod_h).unsqueeze(1).chunk(6, dim=-1)
             )
             es_msa, esc_msa, eg_msa, es_mlp, esc_mlp, eg_mlp = (
-                dit.adaLN_edge_modulation(te_e).unsqueeze(1).unsqueeze(1).chunk(6, dim=-1)
+                dit.adaLN_edge_modulation[1](mod_e).unsqueeze(1).unsqueeze(1).chunk(6, dim=-1)
             )
-            x_norm = (
-                self._ln_nodes(H, *lns["norm1"], node_mask_f, inv_node_elems) * (1 + sc_msa) + s_msa
-            ) * node_mask_b
-            e_norm = (
-                self._ln_edges(edge_attr, *lns["norm1_edge"], pair_mask_f, inv_edge_elems) * (1 + esc_msa) + es_msa
-            ) * pair_mask_b
+            if fused:
+                x_norm = norm_nodes(H, *lns["norm1"], node_mask_f, inv_node_elems, sc_msa, s_msa)
+                e_norm = norm_edges(edge_attr, *lns["norm1_edge"], pair_mask_f, inv_edge_elems, esc_msa, es_msa)
+            else:
+                x_norm = (
+                    norm_nodes(H, *lns["norm1"], node_mask_f, inv_node_elems) * (1 + sc_msa) + s_msa
+                ) * node_mask_b
+                e_norm = (
+                    norm_edges(edge_attr, *lns["norm1_edge"], pair_mask_f, inv_edge_elems) * (1 + esc_msa) + es_msa
+                ) * pair_mask_b
 
             w_src, w_tgt, w_ed, b_fe, fe_rest = self._dit_splits[idx]
             h_src_p = F.linear(x_norm, w_src)
             h_tgt_p = F.linear(x_norm, w_tgt)
             ed_p = F.linear(torch.cat([e_norm, dist], dim=-1), w_ed, b_fe)
-            msg = fe_rest(ed_p + h_src_p.unsqueeze(2) + h_tgt_p.unsqueeze(1)) * pair_mask_b
-            x_agg = msg.sum(dim=2) * inv_deg
+            if fused:
+                msg = fe_rest[1](dense_kernels.message_activation(ed_p, h_src_p, h_tgt_p))
+                x_agg = dense_kernels.neighbor_mean(msg, pair_mask_b, inv_deg)
+            else:
+                msg = fe_rest(ed_p + h_src_p.unsqueeze(2) + h_tgt_p.unsqueeze(1)) * pair_mask_b
+                x_agg = msg.sum(dim=2) * inv_deg
+            del msg
 
             qkv = dit.qkv_proj(x_agg)
             Q, K, V = qkv.chunk(3, dim=-1)
-            Q = self._ln_nodes(Q, *lns["norm_q"], node_mask_f, inv_node_elems)
-            K = self._ln_nodes(K, *lns["norm_k"], node_mask_f, inv_node_elems)
+            # Joint reductions retain the same CUDA reduction tree once the
+            # block height saturates, before a graph spans multiple blocks.
+            if (
+                fused and B >= 16 and 128 < N * h_dim <= 65536
+                and lns["norm_q"][0] is None and lns["norm_q"] == lns["norm_k"]
+            ):
+                Q, K = norm_nodes(qkv, *lns["norm_q"], node_mask_f, inv_node_elems, joint_qk=True).chunk(2)
+            else:
+                Q = norm_nodes(Q, *lns["norm_q"], node_mask_f, inv_node_elems)
+                K = norm_nodes(K, *lns["norm_k"], node_mask_f, inv_node_elems)
             Q = Q.view(B, N, dit.num_heads, dit.d_head).transpose(1, 2)
             K = K.view(B, N, dit.num_heads, dit.d_head).transpose(1, 2)
             V = V.view(B, N, dit.num_heads, dit.d_head).transpose(1, 2)
@@ -444,46 +499,68 @@ class FastDenseMegaFNV3Conf(nn.Module):
             attn_out = attn_out.transpose(1, 2).reshape(B, N, dit.hidden_size)
             y = dit.out_projection(attn_out) * node_mask_b
 
-            H = (H + g_msa * y) * node_mask_b
             y_e = dit.lin_edge0(y)
-            edge = (edge_attr + eg_msa * (y_e.unsqueeze(2) + y_e.unsqueeze(1))) * pair_mask_b
+            if fused:
+                H = dense_kernels.gated_residual(H, y, g_msa, node_mask_f)
+                edge = dense_kernels.gated_residual(edge_attr, y_e, eg_msa, pair_mask_f)
+                h_mod = norm_nodes(H, *lns["norm2"], node_mask_f, inv_node_elems, sc_mlp, s_mlp)
+            else:
+                H = (H + g_msa * y) * node_mask_b
+                edge = (edge_attr + eg_msa * (y_e.unsqueeze(2) + y_e.unsqueeze(1))) * pair_mask_b
+                h_mod = (
+                    norm_nodes(H, *lns["norm2"], node_mask_f, inv_node_elems) * (1 + sc_mlp) + s_mlp
+                ) * node_mask_b
+            h_ff = norm_nodes(h_mod, *lns["ffn_norm"], node_mask_f, inv_node_elems)
+            if fused:
+                delta_h = dit.ffn[2](dense_kernels.swiglu(dit.ffn[0](h_ff)))
+                H = dense_kernels.gated_residual(H, delta_h, g_mlp, node_mask_f)
+            else:
+                H = (H + g_mlp * dit.ffn(h_ff)) * node_mask_b
 
-            h_mod = (
-                self._ln_nodes(H, *lns["norm2"], node_mask_f, inv_node_elems) * (1 + sc_mlp) + s_mlp
-            ) * node_mask_b
-            H = (
-                H + g_mlp * dit.ffn(self._ln_nodes(h_mod, *lns["ffn_norm"], node_mask_f, inv_node_elems))
-            ) * node_mask_b
-
-            e_in = dit.lin_edge1(torch.cat([edge, dist], dim=-1)) * pair_mask_b
-            e_mod = (
-                self._ln_edges(e_in, *lns["norm2_edge"], pair_mask_f, inv_edge_elems) * (1 + esc_mlp) + es_mlp
-            ) * pair_mask_b
-            edge_attr = (
-                edge
-                + eg_mlp * dit.ffn_edge(self._ln_edges(e_mod, *lns["ffn_norm_edge"], pair_mask_f, inv_edge_elems))
-            ) * pair_mask_b
+            # Both normalization paths mask the input before accumulating moments.
+            e_in = dit.lin_edge1(torch.cat([edge, dist], dim=-1))
+            if fused:
+                e_mod = norm_edges(e_in, *lns["norm2_edge"], pair_mask_f, inv_edge_elems, esc_mlp, es_mlp)
+            else:
+                e_mod = (
+                    norm_edges(e_in, *lns["norm2_edge"], pair_mask_f, inv_edge_elems) * (1 + esc_mlp) + es_mlp
+                ) * pair_mask_b
+            e_ff = norm_edges(e_mod, *lns["ffn_norm_edge"], pair_mask_f, inv_edge_elems)
+            if fused:
+                delta_e = dit.ffn_edge[2](dense_kernels.swiglu(dit.ffn_edge[0](e_ff)))
+                edge_attr = dense_kernels.gated_residual(edge, delta_e, eg_mlp, pair_mask_f)
+            else:
+                edge_attr = (edge + eg_mlp * dit.ffn_edge(e_ff)) * pair_mask_b
 
             # 3) XEGNNK with factored phi_message + fused Triton aggregation
-            pos_f = pos.float() * node_mask_f.unsqueeze(-1)
-            pos_f = (pos_f - pos_f.sum(dim=1, keepdim=True) * inv_n_nodes) * node_mask_f.unsqueeze(-1)
-            norm_p = torch.linalg.norm(pos_f, dim=2, keepdim=True) * node_mask_f.unsqueeze(-1)
-            mean_norm = norm_p.sum(dim=1, keepdim=True) * inv_n_nodes
             x_w32, _, x_eps = lns["x_norm"]
-            pos_f = (x_w32.unsqueeze(0) * pos_f / (mean_norm + x_eps)) * node_mask_f.unsqueeze(-1)
-            pos = pos_f.to(dtype)
+            if fused:
+                pos = dense_kernels.vector_norm(pos, node_mask_f, inv_n_nodes, x_w32, x_eps)
+            else:
+                pos_f = pos.float() * node_mask_f.unsqueeze(-1)
+                pos_f = (pos_f - pos_f.sum(dim=1, keepdim=True) * inv_n_nodes) * node_mask_f.unsqueeze(-1)
+                norm_p = torch.linalg.norm(pos_f, dim=2, keepdim=True) * node_mask_f.unsqueeze(-1)
+                mean_norm = norm_p.sum(dim=1, keepdim=True) * inv_n_nodes
+                pos_f = (x_w32.unsqueeze(0) * pos_f / (mean_norm + x_eps)) * node_mask_f.unsqueeze(-1)
+                pos = pos_f.to(dtype)
 
-            H_e = self._ln_nodes(egnn.h_projection(H), *lns["h_norm"], node_mask_f, inv_node_e_elems)
+            H_e = norm_nodes(egnn.h_projection(H), *lns["h_norm"], node_mask_f, inv_node_e_elems)
             dc = egnn.coord_projection(pos)
-            dc_rel = dc.unsqueeze(2) - dc.unsqueeze(1)
-            rel_dist_feat = (dc_rel * dc_rel).sum(dim=3)
+            if fused:
+                rel_dist_feat = dense_kernels.distances(dc, full=False)
+            else:
+                dc_rel = dc.unsqueeze(2) - dc.unsqueeze(1)
+                rel_dist_feat = (dc_rel * dc_rel).sum(dim=3)
 
             wt, ws, wed, wte, bpm, pm_rest = self._egnn_splits[idx]
             ht_p = F.linear(H_e, wt)
             hs_p = F.linear(H_e, ws)
             te_p = F.linear(te_e, wte)
             ed_m = F.linear(torch.cat([edge_attr, rel_dist_feat], dim=-1), wed, bpm)
-            m_ij = pm_rest(ed_m + ht_p.unsqueeze(1) + hs_p.unsqueeze(2) + te_p.unsqueeze(1).unsqueeze(1))
+            if fused:
+                m_ij = pm_rest[1](dense_kernels.message_activation(ed_m, hs_p, ht_p, te_p))
+            else:
+                m_ij = pm_rest(ed_m + ht_p.unsqueeze(1) + hs_p.unsqueeze(2) + te_p.unsqueeze(1).unsqueeze(1))
 
             w_rad = egnn.phi_x(m_ij)
             clamp_val = float(egnn.coor_update_clamp_value or 0.0)
