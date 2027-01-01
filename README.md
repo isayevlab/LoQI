@@ -6,7 +6,7 @@ coordinates. Relax structures with AIMNet2, remove duplicates with iRMSD,
 and check bond lengths, nonbonded clashes and stereochemistry.
 
 **1.2 release candidate** · [Changes and migration guide](CHANGELOG.md) ·
-[GPU benchmarks](scripts/README.md#benchmark-the-inference-api)
+[GPU batching](#batched-gpu-inference) · [Benchmark results](scripts/README.md#batched-gpu-results)
 
 The package still uses the verified `loqi_flow_v1.1.0` weights.
 
@@ -29,18 +29,22 @@ CUDA-enabled PyTorch build compatible with your system first. LoQI requires
 
 ```bash
 python -m pip install "loqi @ git+https://github.com/isayevlab/LoQI.git"
-loqi sample 'CC/C=C/C' -n 3 --seed 42 --topology-check --stereo-check -o pentene.sdf
+loqi doctor --json
+loqi sample 'CC/C=C/C' -n 3 --seed 42 --topology-check --stereo-check \
+  --summary-json pentene-run.json -o pentene.sdf
 loqi check -i pentene.sdf --clash-check --json
 ```
 
-The Git installation follows the repository default branch. To test this
-candidate before publication, install your local checkout with
-`python -m pip install -e .` and confirm `loqi --version` reports `1.2.0rc1`.
+The Git installation follows the default branch. The current checkout reports
+`1.2.0rc1`. For reproducible runs, record the Git revision as well as
+`loqi --version`. Use `loqi sample --help` to see which options are installed.
 
 The example requests three conformers of (E)-2-pentene. The first run downloads and
 verifies the default `loqi_flow_v1.1.0` checkpoint (about 350 MiB). The SDF
-contains one record per successful sample. Check the reported counts before
-using the structures. You can run inference without downloading ChEMBL3D.
+contains one record per successful sample. Look for `n_confs_written` in
+`pentene-run.json` and review the pass rates from `loqi check`. The check
+command can succeed even if some conformers fail. Sampling requires no
+ChEMBL3D download.
 
 To relax those coordinates and keep up to two conformers within 5 kcal/mol
 of the lowest energy, run the following command. The package includes the
@@ -66,10 +70,22 @@ Each result is one RDKit molecule with multiple conformers. Inputs stay in
 order and hydrogens are explicit by default. See the [Python guide](docs/inference.md#python-workflows)
 for checkpoint reuse, relaxation and energy-ranked selection.
 
-For mixed-size libraries on CUDA, try `loqi sample --throughput -i library.smi -o library.sdf`
-or `generate_conformers(..., throughput=True)`.
-This combines small batches and reuses CUDA graphs. Batch shapes affect seeded
-samples. See [GPU batching](docs/inference.md#gpu-batching) for timing and memory tradeoffs.
+### Batched GPU inference
+
+Send multiple molecules in one request. On CUDA, `--throughput` packs
+small batches together and reuses CUDA graphs across sampling steps.
+
+```bash
+loqi sample 'CCO' 'C[C@H](O)F' 'CC(=O)Oc1ccccc1C(=O)O' -n 4 \
+  --device cuda --throughput --summary-json timings.json -o gpu.sdf
+```
+
+For repeated calls, [reuse a loaded model](docs/inference.md#gpu-batching)
+with `load_model(device="cuda", throughput=True)`. Changing batch shapes
+can change coordinates for the same seed. On a shared L40S, the summed
+median sampling time for [six warm workloads](scripts/README.md#batched-gpu-results)
+fell from 13.07 s with the earlier eager implementation to 2.61 s with
+throughput mode. A single CLI invocation also pays for startup and model loading.
 
 ## Choose a workflow
 

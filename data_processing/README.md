@@ -49,9 +49,11 @@ data/ChEMBL3D/
 ```
 
 [process_chembl3d.py](process_chembl3d.py) reads size groups and chooses the
-row with the lowest absolute `energy` for each `mol_id` across its observed
-stereo classes. It combines those coordinates with the matching SDF topology
-and encodes stereochemistry from the selected geometry.
+row with the smallest numerical `energy` for each `mol_id` across its observed
+stereo classes. For example, the processor selects −10 over −8. Ties select the first row.
+Rows for each ID must be contiguous within the group. The processor combines
+the selected coordinates with the matching SDF topology and encodes
+stereochemistry from that geometry.
 
 Start with up to 30 molecules from group `010`. A smoke run writes the full
 set of file types, so keep it separate from the training dataset.
@@ -106,8 +108,15 @@ python data_processing/process_sdf.py \
 ```
 
 The smoke test stops after 30 successful conversions or the end of the file.
-Review conversion warnings and confirm all three splits are populated.
-Then run the full conversion in a separate directory.
+A positive `--limit_molecules` overrides 30 and counts converted records,
+including repeated conformers. If the first records contain fewer than three
+distinct parents, raise the limit or choose a more diverse pilot file.
+
+Review conversion warnings and confirm that `outputs/sdf_smoke/processed/`
+contains all three graph files and their statistics. To inspect examples
+before training, follow the [runtime guide](../scripts/README.md#measure-runtime-by-molecular-size)
+with `--dataset_pt outputs/sdf_smoke/processed/train_h.pt`, `--prepare_only`
+and atom counts present in your split. Run the full conversion separately.
 
 ```bash
 python data_processing/process_sdf.py \
